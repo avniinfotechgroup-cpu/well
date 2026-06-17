@@ -1,0 +1,65 @@
+{
+  "expo": {
+    "name": "The Pin Wells",
+    "slug": "mohua-wells-mobile",
+    "scheme": "thepinwell",
+    "version": "1.0.1",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#ffffff"
+    },
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "This app needs access to location to capture GPS coordinates for well documentation.",
+        "NSCameraUsageDescription": "This app needs access to camera to capture images of wells.",
+        "NSMicrophoneUsageDescription": "This app needs access to microphone to record videos of wells."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#FFFFFF"
+      },
+      "permissions": [
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_MEDIA_LOCATION",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ],
+      "package": "com.parthhui.mohuawellsmobile"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-location",
+      "expo-image-picker",
+      "expo-camera",
+      "expo-secure-store",
+      "expo-av",
+      "expo-font"
+    ],
+    "extra": {
+      "apiUrl": "https://internship.aicte-india.org/well-management/api",
+      "eas": {
+        "projectId": "bd59c729-8887-4bd2-904d-94f6030f298e"
+      }
+    },
+    "owner": "lakshayaatyagi"
+  }
+}

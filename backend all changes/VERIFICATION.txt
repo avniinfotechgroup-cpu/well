@@ -1,0 +1,16 @@
+VERIFICATION PASSED
+
+Comparison range:
+b767a6cdee4e83e4315131c5071abb114cd9d189..5ec5268bb48261beb1272d71d1bb37f076590633
+
+Backend changed paths expected from Git: 24
+Backend complete files included: 24
+Missing files: 0
+Extra backend files: 0
+SHA-256 source/package mismatches: 0
+Deleted or renamed backend files: 0
+Uncommitted backend changes: 0
+Patch parse check: passed
+Patch reverse-apply check against latest laks Git index: passed
+
+Frontend directories mobile-app/ and web-app/ were intentionally excluded.

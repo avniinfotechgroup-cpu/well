@@ -1,0 +1,4121 @@
+diff --git a/config/database.js b/config/database.js
+index 4cc7004..fae0b97 100644
+--- a/config/database.js
++++ b/config/database.js
+@@ -1,4 +1,12 @@
+ const mongoose = require('mongoose');
++let mongoMemoryServer;
++try {
++  const { MongoMemoryServer } = require('mongodb-memory-server');
++  mongoMemoryServer = MongoMemoryServer;
++} catch (e) {
++  // mongodb-memory-server may not be installed in some environments
++  mongoMemoryServer = null;
++}
+ 
+ const connectDB = async () => {
+   try {
+@@ -6,8 +14,21 @@ const connectDB = async () => {
+       ? process.env.MONGODB_TEST_URI 
+       : process.env.MONGODB_URI;
+ 
+-    const conn = await mongoose.connect(mongoURI, {
+-      // Remove deprecated options that are now defaults in Mongoose 6+
++    let finalUri = mongoURI;
++    if (!finalUri) {
++      if (mongoMemoryServer) {
++        const ms = await mongoMemoryServer.create();
++        finalUri = ms.getUri();
++        // store instance so we can stop it on shutdown
++        global.__MONGO_MEM_SERVER = ms;
++        console.log('⚡ Using in-memory MongoDB for local development');
++      } else {
++        throw new Error('MONGODB_URI is not set and mongodb-memory-server is not available');
++      }
++    }
++
++    const conn = await mongoose.connect(finalUri, {
++      // defaults are sufficient for mongoose 6+
+     });
+ 
+     console.log(`📦 MongoDB Connected: ${conn.connection.host}`);
+@@ -45,6 +66,14 @@ mongoose.connection.on('disconnected', () => {
+ process.on('SIGINT', async () => {
+   try {
+     await mongoose.connection.close();
++    if (global.__MONGO_MEM_SERVER) {
++      try {
++        await global.__MONGO_MEM_SERVER.stop();
++        console.log('🧹 In-memory MongoDB stopped');
++      } catch (e) {
++        console.error('Error stopping in-memory MongoDB', e);
++      }
++    }
+     console.log('🔒 MongoDB connection closed through app termination');
+     process.exit(0);
+   } catch (error) {
+diff --git a/controllers/adminController.js b/controllers/adminController.js
+index 4c318c6..4f46f13 100644
+--- a/controllers/adminController.js
++++ b/controllers/adminController.js
+@@ -7,7 +7,7 @@ const Well = require('../models/Well');
+ const AuditLog = require('../models/AuditLog');
+ const Notification = require('../models/Notification');
+ const { successResponse, errorResponse } = require('../utils/response');
+-const { USER_ROLES } = require('../utils/constants');
++const { USER_ROLES, APPROVAL_STATUS, BUSINESS_RULES } = require('../utils/constants');
+ const xlsx = require('xlsx');
+ const crypto = require('crypto');
+ 
+@@ -24,6 +24,141 @@ const generateTemporaryPassword = () => {
+   return password;
+ };
+ 
++const DEFAULT_REPORT_STATES = [
++  'ANDHRA PRADESH', 'ARUNACHAL PRADESH', 'ASSAM', 'BIHAR', 'CHHATTISGARH', 'DELHI',
++  'GOA', 'GUJARAT', 'HARYANA', 'HIMACHAL PRADESH', 'JHARKHAND', 'KARNATAKA',
++  'KERALA', 'MADHYA PRADESH', 'MAHARASHTRA', 'MANIPUR', 'MEGHALAYA', 'MIZORAM',
++  'NAGALAND', 'ODISHA', 'PUNJAB', 'RAJASTHAN', 'SIKKIM', 'TAMIL NADU', 'TELANGANA',
++  'TRIPURA', 'UTTAR PRADESH', 'UTTARAKHAND', 'WEST BENGAL'
++];
++
++const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++
++const stateRegexQuery = (state) => ({
++  $regex: `^\\s*${escapeRegex(String(state || '').trim())}\\s*$`,
++  $options: 'i'
++});
++
++const normalizeStateName = (state) => String(state || '').trim().toUpperCase();
++
++const hasValue = (value) => String(value ?? '').trim().length > 0;
++const displayValue = (value, fallback = 'Not available') => {
++  const text = String(value ?? '').trim();
++  return text || fallback;
++};
++const displayDateTime = (value) => {
++  if (!value) return 'Not available';
++  const date = new Date(value);
++  if (Number.isNaN(date.getTime())) return 'Not available';
++  return date.toLocaleString('en-IN', {
++    day: '2-digit',
++    month: '2-digit',
++    year: 'numeric',
++    hour: '2-digit',
++    minute: '2-digit',
++    hour12: false
++  }).replace(',', '');
++};
++const reportSortValue = (value) => String(value ?? '').trim().toUpperCase();
++const compareReportValues = (a, b) => reportSortValue(a).localeCompare(reportSortValue(b), 'en-IN');
++const sortReportRows = (rows, columns) => rows.sort((a, b) => {
++  for (const column of columns) {
++    const diff = compareReportValues(a[column], b[column]);
++    if (diff) return diff;
++  }
++  return 0;
++});
++const fullNameParts = (name = '') => {
++  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
++  return {
++    firstName: parts[0] || '',
++    lastName: parts.length > 1 ? parts.slice(1).join(' ') : ''
++  };
++};
++const studentCityValue = (student) => displayValue(student?.city || student?.aicteProfile?.student_city);
++const studentStateValue = (student) => displayValue(student?.state || student?.aicteProfile?.student_state);
++const mentorCityValue = (mentor) => displayValue(mentor?.city);
++const mentorStateValue = (mentor) => displayValue(mentor?.state);
++const userPhoneValue = (user) => displayValue(user?.profile?.phone || user?.phone);
++const compactInstitutionId = (user) => displayValue(user?.pid || user?.institutionId);
++const getUserId = (value) => {
++  if (!value) return '';
++  if (value._id) return String(value._id);
++  return String(value);
++};
++
++const buildUserFilter = ({ role, state, institutionId }) => {
++  const query = { role };
++  const normalizedState = normalizeStateName(state);
++
++  if (institutionId && institutionId !== 'all') {
++    query.$or = [
++      { institutionId },
++      { pid: institutionId }
++    ];
++  }
++
++  if (normalizedState) {
++    const regex = stateRegexQuery(normalizedState);
++    const stateMatch = role === USER_ROLES.STUDENT
++      ? {
++          $or: [
++            { state: regex },
++            { 'aicteProfile.student_state': regex }
++          ]
++        }
++      : { state: regex };
++
++    if (query.$or) {
++      query.$and = [{ $or: query.$or }, stateMatch];
++      delete query.$or;
++    } else {
++      Object.assign(query, stateMatch);
++    }
++  }
++
++  return query;
++};
++
++const applyWorksheetFormatting = (ws, rows, defaultWidth = 18) => {
++  const headers = rows.length ? Object.keys(rows[0]) : [];
++  ws['!cols'] = headers.map((header) => ({
++    wch: Math.min(45, Math.max(defaultWidth, header.length + 2, ...rows.map((row) => String(row[header] ?? '').length + 2)))
++  }));
++
++  if (headers.length) {
++    ws['!autofilter'] = {
++      ref: xlsx.utils.encode_range({
++        s: { r: 0, c: 0 },
++        e: { r: Math.max(rows.length, 1), c: headers.length - 1 }
++      })
++    };
++    ws['!freeze'] = { xSplit: 0, ySplit: 1 };
++    headers.forEach((_, index) => {
++      const cellRef = xlsx.utils.encode_cell({ r: 0, c: index });
++      if (ws[cellRef]) {
++        ws[cellRef].s = {
++          font: { bold: true, color: { rgb: 'FFFFFF' } },
++          fill: { fgColor: { rgb: '1D4ED8' } },
++          alignment: { horizontal: 'center' }
++        };
++      }
++    });
++  }
++};
++
++const appendJsonSheet = (wb, sheetName, rows, headers = null) => {
++  const sheetHeaders = headers || Object.keys(rows[0] || {});
++  const ws = rows.length
++    ? xlsx.utils.json_to_sheet(rows, { header: sheetHeaders })
++    : xlsx.utils.aoa_to_sheet([sheetHeaders]);
++  const formattingRows = rows.length
++    ? rows
++    : [Object.fromEntries(sheetHeaders.map((header) => [header, '']))];
++  applyWorksheetFormatting(ws, formattingRows);
++  xlsx.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
++};
++
+ class AdminController {
+   /**
+    * Preview teacher Excel file without creating accounts
+@@ -152,7 +287,7 @@ class AdminController {
+   /**
+    * Onboard selected teachers from parsed Excel rows
+    * POST /api/admin/teachers/onboard
+-   * Body: { teachers: [{ name, email, institutionId, phone, rowIndex }] }
++   * Body: { teachers: [{ name, email, institutionId, phone, city, state, rowIndex }] }
+    */
+   async onboardSelectedTeachers(req, res) {
+     try {
+@@ -354,9 +489,12 @@ class AdminController {
+   async updateMentor(req, res) {
+     try {
+       const { id } = req.params;
+-      const { name, email, phone, institutionId, institutionName, isActive } = req.body;
++      const { name, email, phone, institutionId, institutionName, pid, isActive, city, state } = req.body;
++      const nextPid = pid !== undefined ? pid : institutionId;
++      const nextCity = city !== undefined ? String(city || '').trim() : undefined;
++      const nextState = state !== undefined ? String(state || '').trim().toUpperCase() : undefined;
+ 
+-      console.log(`📝 [UPDATE MENTOR] ID: ${id}, Body:`, { name, email, phone, institutionId, institutionName, isActive });
++      console.log(`📝 [UPDATE MENTOR] ID: ${id}, Body:`, { name, email, phone, institutionId, institutionName, city, state, isActive });
+ 
+       // Validate mentor exists
+       const mentor = await User.findOne({ _id: id, role: USER_ROLES.MENTOR });
+@@ -368,7 +506,8 @@ class AdminController {
+         currentName: mentor.name, 
+         currentEmail: mentor.email,
+         currentInstitutionId: mentor.institutionId,
+-        currentInstitutionName: mentor.institutionName
++        currentInstitutionName: mentor.institutionName,
++        currentPid: mentor.pid
+       });
+ 
+       // Check if email is being changed and if it's already taken
+@@ -379,12 +518,23 @@ class AdminController {
+         }
+       }
+ 
++      if (nextCity !== undefined && nextCity.length > 100) {
++        return errorResponse(res, 'City cannot exceed 100 characters', 400);
++      }
++
++      if (nextState !== undefined && nextState.length > 100) {
++        return errorResponse(res, 'State cannot exceed 100 characters', 400);
++      }
++
+       // Update fields
+       if (name) mentor.name = name;
+       if (email) mentor.email = email;
+       if (phone !== undefined) mentor.phone = phone;
+       if (institutionId !== undefined) mentor.institutionId = institutionId;
++      if (nextPid !== undefined) mentor.pid = nextPid;
+       if (institutionName !== undefined) mentor.institutionName = institutionName;
++      if (nextCity !== undefined) mentor.city = nextCity;
++      if (nextState !== undefined) mentor.state = nextState;
+       if (isActive !== undefined) mentor.isActive = isActive;
+ 
+       await mentor.save();
+@@ -394,6 +544,9 @@ class AdminController {
+         email: mentor.email,
+         institutionId: mentor.institutionId,
+         institutionName: mentor.institutionName,
++        pid: mentor.pid,
++        city: mentor.city,
++        state: mentor.state,
+         isActive: mentor.isActive
+       });
+ 
+@@ -407,7 +560,7 @@ class AdminController {
+           mentorId: mentor._id,
+           mentorName: mentor.name,
+           mentorEmail: mentor.email,
+-          changes: { name, email, phone, institutionId, institutionName, isActive },
++          changes: { name, email, phone, institutionId, institutionName, pid: nextPid, city: nextCity, state: nextState, isActive },
+         },
+       }).catch(() => {});
+ 
+@@ -644,6 +797,103 @@ class AdminController {
+     }
+   }
+ 
++  /**
++   * Remove a student assignment from a mentor.
++   * DELETE /api/admin/assignments/mentor/:mentorId/student/:studentId
++   */
++  async unassignStudentFromMentor(req, res) {
++    try {
++      const { mentorId, studentId } = req.params;
++
++      if (!mentorId || !studentId) {
++        return errorResponse(res, 'mentorId and studentId are required', 400);
++      }
++
++      const assignment = await assignmentService.unassignStudentFromMentor(mentorId, studentId);
++
++      if (!assignment.changed) {
++        return successResponse(res, assignment, 'Student was already unassigned from this mentor');
++      }
++
++      await AuditLog.createLog({
++        userId: req.user._id,
++        action: 'student_unassigned',
++        resource: 'assignment',
++        resourceId: studentId,
++        metadata: {
++          studentId,
++          mentorId,
++        },
++      }).catch(() => {});
++
++      await Notification.createNotification({
++        userId: studentId,
++        type: 'student_unassigned',
++        title: 'Mentor Assignment Removed',
++        message: `Your mentor assignment with ${assignment.mentor.name} has been removed by admin.`,
++        data: {
++          mentorId,
++          mentorName: assignment.mentor.name,
++        },
++      }).catch((error) => console.error('Notification error:', error));
++
++      return successResponse(res, assignment, 'Student removed from mentor successfully');
++    } catch (error) {
++      console.error('Unassign student from mentor error:', error);
++      return errorResponse(res, error.message, 400);
++    }
++  }
++
++  /**
++   * Remove the current mentor assignment from a student.
++   * DELETE /api/admin/assignments/student/:studentId/unassign
++   */
++  async unassignStudent(req, res) {
++    try {
++      const { studentId } = req.params;
++
++      if (!studentId) {
++        return errorResponse(res, 'studentId is required', 400);
++      }
++
++      const assignment = await assignmentService.unassignStudent(studentId);
++
++      if (!assignment.changed) {
++        return successResponse(res, assignment, 'Student is already unassigned');
++      }
++
++      await AuditLog.createLog({
++        userId: req.user._id,
++        action: 'student_unassigned',
++        resource: 'assignment',
++        resourceId: studentId,
++        metadata: {
++          studentId,
++          mentorId: assignment.mentorId,
++          mode: 'manual',
++        },
++      }).catch(() => {});
++
++      await Notification.createNotification({
++        userId: studentId,
++        type: 'student_unassigned',
++        title: 'Mentor Assignment Removed',
++        message: assignment.mentor?.name
++          ? `Your mentor assignment with ${assignment.mentor.name} has been removed by admin.`
++          : 'Your mentor assignment has been removed by admin.',
++        data: {
++          mentorId: assignment.mentorId,
++          mentorName: assignment.mentor?.name || '',
++        },
++      }).catch((error) => console.error('Notification error:', error));
++
++      return successResponse(res, assignment, 'Student unassigned successfully');
++    } catch (error) {
++      console.error('Unassign student error:', error);
++      return errorResponse(res, error.message, 400);
++    }
++  }
++
+   /**
+    * Manually assign/reassign multiple students to mentors.
+    * POST /api/admin/assignments/students/assign-bulk
+@@ -1015,10 +1265,13 @@ class AdminController {
+    */
+   async exportWellsExcel(req, res) {
+     try {
+-      const { status, instituteName } = req.query;
++      const { status, instituteName, state } = req.query;
+       const query = {};
+ 
+       if (status && status !== 'all') query.mentorApprovalStatus = status;
++      if (state && state !== 'all') {
++        query.state = { $regex: `^${escapeRegex(String(state).trim())}$`, $options: 'i' };
++      }
+ 
+       if (instituteName && String(instituteName).trim()) {
+         const escapedInstituteName = String(instituteName)
+@@ -1099,6 +1352,7 @@ class AdminController {
+           'Mentor Remarks': w.mentorRemarks || ''
+         };
+       });
++      sortReportRows(rows, ['State', 'District', 'Student Name', 'Submitted Date']);
+ 
+       const wb = xlsx.utils.book_new();
+       const ws = xlsx.utils.json_to_sheet(rows);
+@@ -1122,6 +1376,716 @@ class AdminController {
+     }
+   }
+ 
++  /**
++   * Get final state report data
++   * GET /api/admin/final-report?state=GUJARAT
++   */
++  async getFinalReport(req, res) {
++    try {
++      const requestedState = String(req.query.state || '').trim();
++      const requestedInstitution = String(req.query.institutionId || '').trim();
++      const appliedInstitution = requestedInstitution && requestedInstitution !== 'all' ? requestedInstitution : '';
++      const isAllOver = !requestedState || ['all', 'all-over', 'all over', 'overall', '__all__'].includes(requestedState.toLowerCase());
++
++      const [rawWellStates, rawUserStates, rawStudentAicteStates] = await Promise.all([
++        Well.distinct('state', { state: { $exists: true, $nin: [null, ''] } }),
++        User.distinct('state', { state: { $exists: true, $nin: [null, ''] } }),
++        User.distinct('aicteProfile.student_state', {
++          role: USER_ROLES.STUDENT,
++          'aicteProfile.student_state': { $exists: true, $nin: [null, ''] }
++        })
++      ]);
++
++      const statesFromDb = Array.from(new Set([
++        ...rawWellStates,
++        ...rawUserStates,
++        ...rawStudentAicteStates
++      ]
++        .map(normalizeStateName)
++        .filter(Boolean)))
++        .sort((a, b) => a.localeCompare(b));
++      const states = ['ALL OVER', ...(statesFromDb.length ? statesFromDb : DEFAULT_REPORT_STATES)];
++
++      const selectedState = isAllOver ? '' : normalizeStateName(requestedState);
++      const wellQuery = selectedState
++        ? { state: stateRegexQuery(selectedState) }
++        : {};
++      const studentQuery = buildUserFilter({
++        role: USER_ROLES.STUDENT,
++        state: selectedState,
++        institutionId: appliedInstitution
++      });
++      const mentorQuery = buildUserFilter({
++        role: USER_ROLES.MENTOR,
++        state: selectedState,
++        institutionId: appliedInstitution
++      });
++
++      if (appliedInstitution) {
++        const [institutionStudents, institutionMentors] = await Promise.all([
++          User.find(buildUserFilter({ role: USER_ROLES.STUDENT, institutionId: appliedInstitution })).select('_id').lean(),
++          User.find(buildUserFilter({ role: USER_ROLES.MENTOR, institutionId: appliedInstitution })).select('_id').lean()
++        ]);
++        wellQuery.$or = [
++          { studentId: { $in: institutionStudents.map((student) => student._id) } },
++          { mentorId: { $in: institutionMentors.map((mentor) => mentor._id) } }
++        ];
++      }
++
++      const withStudentCondition = (condition) => {
++        if (studentQuery.$or) {
++          const { $or, ...rest } = studentQuery;
++          return { ...rest, $and: [{ $or }, condition] };
++        }
++
++        if (studentQuery.$and) {
++          return { ...studentQuery, $and: [...studentQuery.$and, condition] };
++        }
++
++        return { ...studentQuery, ...condition };
++      };
++
++      const [
++        wells,
++        totalWell,
++        totalStudent,
++        totalMentor,
++        totalOnboardedMentor,
++        totalAssignedStudents,
++        totalUnassignedStudents
++      ] = await Promise.all([
++        Well.find(wellQuery).select('state district pincode mentorApprovalStatus studentId mentorId').lean(),
++        Well.countDocuments(wellQuery),
++        User.countDocuments(studentQuery),
++        User.countDocuments(mentorQuery),
++        User.countDocuments({ ...mentorQuery, isActive: true }),
++        User.countDocuments(withStudentCondition({ mentorId: { $ne: null } })),
++        User.countDocuments(withStudentCondition({
++          $or: [
++            { mentorId: null },
++            { mentorId: { $exists: false } }
++          ]
++        }))
++      ]);
++
++      const mentorIds = new Set();
++      const studentIds = new Set();
++      const rowMap = new Map();
++
++      wells.forEach((well) => {
++        if (well.mentorId) mentorIds.add(String(well.mentorId));
++        if (well.studentId) studentIds.add(String(well.studentId));
++
++        const district = String(well.district || 'UNKNOWN').trim().toUpperCase();
++        const pincode = String(well.pincode || 'NA').trim();
++        const key = `${district}__${pincode}`;
++
++        if (!rowMap.has(key)) {
++          rowMap.set(key, {
++            district,
++            pincode,
++            totalGigCreated: 0,
++            gigAppliedByStudent: 0,
++            pendingGig: 0,
++            approvedGig: 0,
++            rejectedGig: 0,
++            studentIds: new Set()
++          });
++        }
++
++        const row = rowMap.get(key);
++        row.totalGigCreated += 1;
++        row.gigAppliedByStudent += well.studentId ? 1 : 0;
++        if (well.studentId) row.studentIds.add(String(well.studentId));
++
++        if (well.mentorApprovalStatus === 'approved') row.approvedGig += 1;
++        else if (well.mentorApprovalStatus === 'rejected') row.rejectedGig += 1;
++        else row.pendingGig += 1;
++      });
++
++      const rows = Array.from(rowMap.values())
++        .sort((a, b) => a.district.localeCompare(b.district) || a.pincode.localeCompare(b.pincode))
++        .map((row) => ({
++          district: row.district,
++          pincode: row.pincode,
++          district_label: `${row.district} (${row.pincode})`,
++          total_gig_created: row.totalGigCreated,
++          total_gig_connections: row.totalGigCreated * 5,
++          gig_applied_by_student: row.gigAppliedByStudent,
++          gig_applied_connections: row.gigAppliedByStudent * 5,
++          pending_gig: row.pendingGig,
++          pending_connections: row.pendingGig * 5,
++          approved_gig: row.approvedGig,
++          rejected_gig: row.rejectedGig,
++          no_of_students: row.studentIds.size
++        }));
++
++      const totalCreated = wells.length;
++      const approvedCount = wells.filter((well) => well.mentorApprovalStatus === 'approved').length;
++      const rejectedCount = wells.filter((well) => well.mentorApprovalStatus === 'rejected').length;
++      const pendingCount = wells.filter((well) => !well.mentorApprovalStatus || well.mentorApprovalStatus === 'pending').length;
++
++      return successResponse(
++        res,
++        {
++          states,
++          state_name: selectedState || 'ALL OVER',
++          state_value: selectedState || '__ALL__',
++          totalUser: totalStudent + totalMentor,
++          totalWell,
++          totalStudent,
++          totalMentor,
++          totalOnboardedMentor,
++          totalUploadedWells: totalCreated,
++          totalPendingWells: pendingCount,
++          totalApprovedWells: approvedCount,
++          totalRejectedWells: rejectedCount,
++          totalAssignedStudents,
++          totalUnassignedStudents,
++          total_onboard_mentor: totalOnboardedMentor,
++          no_of_connection: totalCreated * 5,
++          no_of_created: totalCreated,
++          no_notaccepted_gig: rejectedCount,
++          no_of_gig: totalCreated,
++          no_of_conn: totalCreated * 5,
++          no_of_mentor: mentorIds.size,
++          no_of_mentors: totalOnboardedMentor,
++          no_of_students: totalStudent,
++          in_process_gig: pendingCount,
++          no_accepted_gig: approvedCount,
++          gig_approved_by_mentor: approvedCount,
++          conn_sent_for_correction: rejectedCount,
++          pending_gig: pendingCount,
++          in_final_submittion_status: 0,
++          rows
++        },
++        'Final report retrieved successfully'
++      );
++    } catch (error) {
++      console.error('getFinalReport error:', error);
++      return errorResponse(res, error.message, 500);
++    }
++  }
++
++  /**
++   * Export complete multi-sheet final report workbook
++   * GET /api/admin/final-report/export?state=GUJARAT&institutionId=...
++   */
++  async exportFinalReportExcel(req, res) {
++    try {
++      const requestedState = String(req.query.state || '').trim();
++      const institutionId = String(req.query.institutionId || '').trim();
++      const isAllOver = !requestedState || ['all', 'all-over', 'all over', 'overall', '__all__'].includes(requestedState.toLowerCase());
++      const selectedState = isAllOver ? '' : normalizeStateName(requestedState);
++      const appliedInstitution = institutionId && institutionId !== 'all' ? institutionId : '';
++
++      const studentQuery = buildUserFilter({
++        role: USER_ROLES.STUDENT,
++        state: selectedState,
++        institutionId: appliedInstitution
++      });
++      const mentorQuery = buildUserFilter({
++        role: USER_ROLES.MENTOR,
++        state: selectedState,
++        institutionId: appliedInstitution
++      });
++
++      const [students, mentors] = await Promise.all([
++        User.find(studentQuery).select('-password').sort({ name: 1 }).lean(),
++        User.find(mentorQuery).select('-password').sort({ name: 1 }).lean()
++      ]);
++
++      const studentIdsForFilter = students.map((student) => student._id);
++      const mentorIdsForFilter = mentors.map((mentor) => mentor._id);
++      const wellQuery = {};
++
++      if (selectedState) {
++        wellQuery.state = stateRegexQuery(selectedState);
++      }
++
++      if (appliedInstitution) {
++        wellQuery.$or = [
++          { studentId: { $in: studentIdsForFilter } },
++          { mentorId: { $in: mentorIdsForFilter } }
++        ];
++      }
++
++      const wells = await Well.find(wellQuery).sort({ createdAt: -1 }).lean();
++
++      const relatedUserIds = new Set([
++        ...students.map((student) => String(student._id)),
++        ...mentors.map((mentor) => String(mentor._id))
++      ]);
++      wells.forEach((well) => {
++        if (well.studentId) relatedUserIds.add(String(well.studentId));
++        if (well.mentorId) relatedUserIds.add(String(well.mentorId));
++      });
++
++      const relatedUsers = relatedUserIds.size
++        ? await User.find({ _id: { $in: Array.from(relatedUserIds) } }).select('-password').lean()
++        : [];
++      const userMap = new Map(relatedUsers.map((user) => [String(user._id), user]));
++      const studentMap = new Map(students.map((student) => [String(student._id), student]));
++      const mentorMap = new Map(mentors.map((mentor) => [String(mentor._id), mentor]));
++
++      const wellsByStudent = new Map();
++      const wellsByMentor = new Map();
++      wells.forEach((well) => {
++        const studentId = getUserId(well.studentId);
++        const mentorId = getUserId(well.mentorId);
++        if (studentId) {
++          if (!wellsByStudent.has(studentId)) wellsByStudent.set(studentId, []);
++          wellsByStudent.get(studentId).push(well);
++        }
++        if (mentorId) {
++          if (!wellsByMentor.has(mentorId)) wellsByMentor.set(mentorId, []);
++          wellsByMentor.get(mentorId).push(well);
++        }
++      });
++
++      const assignedStudents = students.filter((student) => Boolean(student.mentorId));
++      const approvedWells = wells.filter((well) => well.mentorApprovalStatus === APPROVAL_STATUS.APPROVED);
++      const pendingWells = wells.filter((well) => !well.mentorApprovalStatus || well.mentorApprovalStatus === APPROVAL_STATUS.PENDING);
++
++      const summaryRows = [
++        { Field: 'Report Name', Value: 'Final Report' },
++        { Field: 'Generated At', Value: displayDateTime(new Date()) },
++        { Field: 'Generated By Admin', Value: displayValue(req.user?.name || req.user?.email) },
++        { Field: 'Applied State Filter', Value: selectedState || 'All States' },
++        { Field: 'Applied Institution Filter', Value: appliedInstitution || 'All Institutions' },
++        { Field: 'Total Wells', Value: wells.length },
++        { Field: 'Total Students', Value: students.length },
++        { Field: 'Total Mentors', Value: mentors.length },
++        { Field: 'Total On-boarded Mentors', Value: mentors.filter((mentor) => mentor.isActive !== false).length },
++        { Field: 'Total Assigned Students', Value: assignedStudents.length },
++        { Field: 'Total Unassigned Students', Value: students.length - assignedStudents.length },
++        { Field: 'Total Well Uploads/Submissions', Value: wells.length },
++        { Field: 'Total Approved Wells/Submissions', Value: approvedWells.length },
++        { Field: 'Total Pending Wells/Submissions', Value: pendingWells.length }
++      ];
++
++      const studentRows = students.map((student) => {
++        const mentor = student.mentorId ? userMap.get(String(student.mentorId)) : null;
++        const studentWells = wellsByStudent.get(String(student._id)) || [];
++        const parts = fullNameParts(student.name);
++        return {
++          'Student ID': String(student._id),
++          'Student Name': displayValue(student.name),
++          'First Name': displayValue(student.aicteProfile?.student_first_name || parts.firstName),
++          'Last Name': displayValue(student.aicteProfile?.student_last_name || parts.lastName),
++          Email: displayValue(student.email),
++          'Contact Number': userPhoneValue(student.aicteProfile?.student_contact ? { profile: { phone: student.aicteProfile.student_contact } } : student),
++          'Institution ID': compactInstitutionId(student),
++          'Institution Name': displayValue(student.institutionName),
++          Course: displayValue(student.aicteProfile?.student_course),
++          'Stream / Branch': displayValue(student.aicteProfile?.student_stream),
++          'Year of Study': displayValue(student.aicteProfile?.student_year),
++          City: studentCityValue(student),
++          State: studentStateValue(student),
++          'Assigned Mentor Name': mentor ? displayValue(mentor.name) : 'Not assigned',
++          'Assigned Mentor Email': mentor ? displayValue(mentor.email) : 'Not assigned',
++          'Assigned Mentor ID': mentor ? String(mentor._id) : 'Not assigned',
++          'Total Wells Uploaded': studentWells.length,
++          'Total Approved Wells': studentWells.filter((well) => well.mentorApprovalStatus === APPROVAL_STATUS.APPROVED).length,
++          'Total Pending Wells': studentWells.filter((well) => !well.mentorApprovalStatus || well.mentorApprovalStatus === APPROVAL_STATUS.PENDING).length,
++          'Created At': displayDateTime(student.createdAt),
++          'Updated At': displayDateTime(student.updatedAt),
++          Status: student.isActive === false ? 'Inactive' : 'Active'
++        };
++      });
++      sortReportRows(studentRows, ['State', 'Student Name']);
++
++      const mentorRows = mentors.map((mentor) => {
++        const mentorWells = wellsByMentor.get(String(mentor._id)) || [];
++        const parts = fullNameParts(mentor.name);
++        const assignedStudentCount = Array.isArray(mentor.assignedStudents) ? mentor.assignedStudents.length : 0;
++        return {
++          'Mentor ID': String(mentor._id),
++          'Mentor Name': displayValue(mentor.name),
++          'First Name': displayValue(parts.firstName),
++          'Last Name': displayValue(parts.lastName),
++          Email: displayValue(mentor.email),
++          'Contact Number': userPhoneValue(mentor),
++          'Institution ID': compactInstitutionId(mentor),
++          'Institution Name': displayValue(mentor.institutionName),
++          City: mentorCityValue(mentor),
++          State: mentorStateValue(mentor),
++          Capacity: BUSINESS_RULES.MAX_STUDENTS_PER_MENTOR,
++          'Assigned Student Count': assignedStudentCount,
++          'On-boarded Status': mentor.isActive === false ? 'Not onboarded' : 'On-boarded',
++          'Active Status': mentor.isActive === false ? 'Inactive' : 'Active',
++          'Total Students Assigned': assignedStudentCount,
++          'Total Wells Submitted by Assigned Students': mentorWells.length,
++          'Created At': displayDateTime(mentor.createdAt),
++          'Updated At': displayDateTime(mentor.updatedAt)
++        };
++      });
++      sortReportRows(mentorRows, ['State', 'Mentor Name']);
++
++      const wellRows = wells.map((well) => {
++        const student = userMap.get(getUserId(well.studentId));
++        const mentor = userMap.get(getUserId(well.mentorId));
++        return {
++          'Well ID / Connection ID': String(well._id),
++          'Well Name / Title': displayValue(well.wellName),
++          'Well Type': displayValue(well.wellType),
++          'Well Status': displayValue(well.operationalStatus),
++          'Approval Status': displayValue(well.mentorApprovalStatus || APPROVAL_STATUS.PENDING),
++          'Risk Indicator': displayValue((well.riskIndicators || []).join(', ')),
++          State: displayValue(well.state),
++          District: displayValue(well.district),
++          'City / Village / Location': displayValue(well.urbanArea || well.address),
++          Pincode: displayValue(well.pincode),
++          Latitude: well.latitude ?? well.geoLocation?.coordinates?.[1] ?? 'Not available',
++          Longitude: well.longitude ?? well.geoLocation?.coordinates?.[0] ?? 'Not available',
++          'Depth (m)': well.depth ?? 'Not available',
++          'Water Level (m)': well.waterLevel ?? 'Not available',
++          'Water Quality': displayValue(well.waterQuality),
++          'Primary Usage': displayValue(well.primaryUsage),
++          Ownership: displayValue(well.ownership),
++          'Uploaded By Student Name': student ? displayValue(student.name) : 'Not assigned',
++          'Uploaded By Student Email': student ? displayValue(student.email) : 'Not assigned',
++          'Uploaded By Student ID': student ? String(student._id) : 'Not assigned',
++          'Assigned Mentor Name': mentor ? displayValue(mentor.name) : 'Not assigned',
++          'Assigned Mentor Email': mentor ? displayValue(mentor.email) : 'Not assigned',
++          'Assigned Mentor ID': mentor ? String(mentor._id) : 'Not assigned',
++          'Institution Name': displayValue(student?.institutionName || mentor?.institutionName),
++          'Created At / Uploaded At': displayDateTime(well.createdAt),
++          'Updated At': displayDateTime(well.updatedAt),
++          'Approved At': displayDateTime(well.approvalDate),
++          'Remarks / Notes': displayValue(well.mentorRemarks || well.communityNotes)
++        };
++      });
++      sortReportRows(wellRows, ['State', 'District', 'Uploaded By Student Name', 'Created At / Uploaded At']);
++
++      const studentUploadRows = wells
++        .map((well) => {
++          const student = userMap.get(getUserId(well.studentId));
++          const mentor = userMap.get(getUserId(well.mentorId));
++          return {
++            'Student Name': student ? displayValue(student.name) : 'Not assigned',
++            'Student Email': student ? displayValue(student.email) : 'Not assigned',
++            'Student City': student ? studentCityValue(student) : 'Not available',
++            'Student State': student ? studentStateValue(student) : 'Not available',
++            'Student Institution': student ? displayValue(student.institutionName || student.institutionId) : 'Not available',
++            'Well ID': String(well._id),
++            'Well Name / Type': displayValue(well.wellName || well.wellType),
++            'Well State': displayValue(well.state),
++            'Well District': displayValue(well.district),
++            'Well City / Area': displayValue(well.urbanArea),
++            'Well Address': displayValue(well.address),
++            'Well Pincode': displayValue(well.pincode),
++            'Well Latitude': well.latitude ?? well.geoLocation?.coordinates?.[1] ?? 'Not available',
++            'Well Longitude': well.longitude ?? well.geoLocation?.coordinates?.[0] ?? 'Not available',
++            'Well Location': displayValue(
++              [
++                well.urbanArea,
++                well.district,
++                well.state,
++                well.pincode
++              ].filter(hasValue).join(', ')
++            ),
++            'Well Status': displayValue(well.operationalStatus),
++            'Uploaded Date': displayDateTime(well.createdAt),
++            'Approved/Pending Status': displayValue(well.mentorApprovalStatus || APPROVAL_STATUS.PENDING),
++            'Assigned Mentor Name': mentor ? displayValue(mentor.name) : 'Not assigned',
++            'Assigned Mentor Email': mentor ? displayValue(mentor.email) : 'Not assigned',
++            'Mentor City': mentor ? mentorCityValue(mentor) : 'Not available',
++            'Mentor State': mentor ? mentorStateValue(mentor) : 'Not available'
++          };
++        })
++        .sort((a, b) => (
++          compareReportValues(a['Student State'], b['Student State'])
++          || compareReportValues(a['Well State'], b['Well State'])
++          || compareReportValues(a['Student Name'], b['Student Name'])
++          || compareReportValues(a['Uploaded Date'], b['Uploaded Date'])
++        ));
++
++      const mentorMappingRows = students
++        .filter((student) => student.mentorId)
++        .map((student) => {
++          const mentor = userMap.get(String(student.mentorId));
++          const studentWells = wellsByStudent.get(String(student._id)) || [];
++          return {
++            'Mentor Name': mentor ? displayValue(mentor.name) : 'Not assigned',
++            'Mentor Email': mentor ? displayValue(mentor.email) : 'Not assigned',
++            'Mentor City': mentor ? mentorCityValue(mentor) : 'Not available',
++            'Mentor State': mentor ? mentorStateValue(mentor) : 'Not available',
++            'Mentor Institution': mentor ? displayValue(mentor.institutionName || mentor.institutionId) : 'Not available',
++            'Mentor Capacity': BUSINESS_RULES.MAX_STUDENTS_PER_MENTOR,
++            'Mentor On-boarded Status': mentor ? (mentor.isActive === false ? 'Not onboarded' : 'On-boarded') : 'Not assigned',
++            'Student Name': displayValue(student.name),
++            'Student Email': displayValue(student.email),
++            'Student City': studentCityValue(student),
++            'Student State': studentStateValue(student),
++            'Student Institution': displayValue(student.institutionName || student.institutionId),
++            'Student Course': displayValue(student.aicteProfile?.student_course),
++            'Student Branch': displayValue(student.aicteProfile?.student_stream),
++            'Assignment Date': displayDateTime(student.updatedAt),
++            'Total Wells Uploaded by Student': studentWells.length
++          };
++        })
++        .sort((a, b) => (
++          compareReportValues(a['Student State'], b['Student State'])
++          || compareReportValues(a['Mentor State'], b['Mentor State'])
++          || compareReportValues(a['Student Name'], b['Student Name'])
++          || compareReportValues(a['Mentor Name'], b['Mentor Name'])
++        ));
++
++      const institutionMap = new Map();
++      const ensureInstitution = (user) => {
++        const key = displayValue(user?.institutionId || user?.pid, 'Unknown Institution');
++        if (!institutionMap.has(key)) {
++          institutionMap.set(key, {
++            institutionId: key,
++            institutionName: displayValue(user?.institutionName || key),
++            state: user?.role === USER_ROLES.STUDENT ? studentStateValue(user) : mentorStateValue(user),
++            city: user?.role === USER_ROLES.STUDENT ? studentCityValue(user) : mentorCityValue(user),
++            studentIds: new Set(),
++            mentorIds: new Set(),
++            onboardedMentors: new Set(),
++            assignedStudents: new Set(),
++            wellIds: new Set()
++          });
++        }
++        return institutionMap.get(key);
++      };
++
++      students.forEach((student) => {
++        const item = ensureInstitution(student);
++        item.studentIds.add(String(student._id));
++        if (student.mentorId) item.assignedStudents.add(String(student._id));
++      });
++      mentors.forEach((mentor) => {
++        const item = ensureInstitution(mentor);
++        item.mentorIds.add(String(mentor._id));
++        if (mentor.isActive !== false) item.onboardedMentors.add(String(mentor._id));
++      });
++      wells.forEach((well) => {
++        const student = userMap.get(getUserId(well.studentId));
++        const mentor = userMap.get(getUserId(well.mentorId));
++        const user = student || mentor;
++        if (!user) return;
++        ensureInstitution(user).wellIds.add(String(well._id));
++      });
++
++      const institutionRows = Array.from(institutionMap.values())
++        .map((item) => ({
++          'Institution ID': item.institutionId,
++          'Institution Name': item.institutionName,
++          'Institution State': item.state,
++          'Institution City/District': item.city,
++          'Total Students': item.studentIds.size,
++          'Total Mentors': item.mentorIds.size,
++          'Total On-boarded Mentors': item.onboardedMentors.size,
++          'Total Wells': item.wellIds.size,
++          'Total Assigned Students': item.assignedStudents.size,
++          'Total Unassigned Students': item.studentIds.size - item.assignedStudents.size
++        }))
++        .sort((a, b) => (
++          compareReportValues(a['Institution State'], b['Institution State'])
++          || compareReportValues(a['Institution Name'], b['Institution Name'])
++        ));
++
++      const stateDistrictMap = new Map();
++      wells.forEach((well) => {
++        const state = normalizeStateName(well.state) || 'UNKNOWN';
++        const district = normalizeStateName(well.district) || 'UNKNOWN';
++        const key = `${state}__${district}`;
++        if (!stateDistrictMap.has(key)) {
++          stateDistrictMap.set(key, {
++            state,
++            district,
++            wellIds: new Set(),
++            studentIds: new Set(),
++            mentorIds: new Set(),
++            approved: 0,
++            pending: 0
++          });
++        }
++        const item = stateDistrictMap.get(key);
++        item.wellIds.add(String(well._id));
++        if (well.studentId) item.studentIds.add(getUserId(well.studentId));
++        if (well.mentorId) item.mentorIds.add(getUserId(well.mentorId));
++        if (well.mentorApprovalStatus === APPROVAL_STATUS.APPROVED) item.approved += 1;
++        if (!well.mentorApprovalStatus || well.mentorApprovalStatus === APPROVAL_STATUS.PENDING) item.pending += 1;
++      });
++
++      const stateRows = Array.from(stateDistrictMap.values())
++        .map((item) => ({
++          State: item.state,
++          District: item.district,
++          'Total Wells': item.wellIds.size,
++          'Total Students': item.studentIds.size,
++          'Total Mentors': item.mentorIds.size,
++          'Total On-boarded Mentors': Array.from(item.mentorIds).filter((id) => userMap.get(id)?.isActive !== false).length,
++          'Total Student Uploads': item.wellIds.size,
++          'Total Approved Wells': item.approved,
++          'Total Pending Wells': item.pending
++        }))
++        .sort((a, b) => a.State.localeCompare(b.State) || a.District.localeCompare(b.District));
++
++      const summaryHeaders = ['Field', 'Value'];
++      const studentHeaders = [
++        'Student ID', 'Student Name', 'First Name', 'Last Name', 'Email', 'Contact Number',
++        'Institution ID', 'Institution Name', 'Course', 'Stream / Branch', 'Year of Study',
++        'City', 'State', 'Assigned Mentor Name', 'Assigned Mentor Email', 'Assigned Mentor ID',
++        'Total Wells Uploaded', 'Total Approved Wells', 'Total Pending Wells',
++        'Created At', 'Updated At', 'Status'
++      ];
++      const mentorHeaders = [
++        'Mentor ID', 'Mentor Name', 'First Name', 'Last Name', 'Email', 'Contact Number',
++        'Institution ID', 'Institution Name', 'City', 'State', 'Capacity',
++        'Assigned Student Count', 'On-boarded Status', 'Active Status',
++        'Total Students Assigned', 'Total Wells Submitted by Assigned Students',
++        'Created At', 'Updated At'
++      ];
++      const wellHeaders = [
++        'Well ID / Connection ID', 'Well Name / Title', 'Well Type', 'Well Status',
++        'Approval Status', 'Risk Indicator', 'State', 'District', 'City / Village / Location',
++        'Pincode', 'Latitude', 'Longitude', 'Depth (m)', 'Water Level (m)', 'Water Quality',
++        'Primary Usage', 'Ownership', 'Uploaded By Student Name', 'Uploaded By Student Email',
++        'Uploaded By Student ID', 'Assigned Mentor Name', 'Assigned Mentor Email',
++        'Assigned Mentor ID', 'Institution Name', 'Created At / Uploaded At', 'Updated At',
++        'Approved At', 'Remarks / Notes'
++      ];
++      const uploadHeaders = [
++        'Student Name', 'Student Email', 'Student City', 'Student State', 'Student Institution',
++        'Well ID', 'Well Name / Type', 'Well State', 'Well District', 'Well City / Area',
++        'Well Address', 'Well Pincode', 'Well Latitude', 'Well Longitude', 'Well Location',
++        'Well Status', 'Uploaded Date', 'Approved/Pending Status', 'Assigned Mentor Name',
++        'Assigned Mentor Email', 'Mentor City', 'Mentor State'
++      ];
++      const mappingHeaders = [
++        'Mentor Name', 'Mentor Email', 'Mentor City', 'Mentor State', 'Mentor Institution',
++        'Mentor Capacity', 'Mentor On-boarded Status', 'Student Name', 'Student Email',
++        'Student City', 'Student State', 'Student Institution', 'Student Course',
++        'Student Branch', 'Assignment Date', 'Total Wells Uploaded by Student'
++      ];
++      const institutionHeaders = [
++        'Institution ID', 'Institution Name', 'Institution State', 'Institution City/District',
++        'Total Students', 'Total Mentors', 'Total On-boarded Mentors', 'Total Wells',
++        'Total Assigned Students', 'Total Unassigned Students'
++      ];
++      const stateHeaders = [
++        'State', 'District', 'Total Wells', 'Total Students', 'Total Mentors',
++        'Total On-boarded Mentors', 'Total Student Uploads', 'Total Approved Wells',
++        'Total Pending Wells'
++      ];
++
++      const wb = xlsx.utils.book_new();
++      wb.Props = {
++        Title: 'Final Report',
++        Subject: 'The Pin Well / Well Management System',
++        Author: req.user?.name || 'Admin',
++        CreatedDate: new Date()
++      };
++
++      appendJsonSheet(wb, 'Summary', summaryRows, summaryHeaders);
++      appendJsonSheet(wb, 'Students', studentRows, studentHeaders);
++      appendJsonSheet(wb, 'Mentors', mentorRows, mentorHeaders);
++      appendJsonSheet(wb, 'Wells', wellRows, wellHeaders);
++      appendJsonSheet(wb, 'Student Uploads', studentUploadRows, uploadHeaders);
++      appendJsonSheet(wb, 'Mentor Mapping', mentorMappingRows, mappingHeaders);
++      appendJsonSheet(wb, 'Institution Summary', institutionRows, institutionHeaders);
++      appendJsonSheet(wb, 'State Summary', stateRows, stateHeaders);
++
++      const buf = xlsx.write(wb, { bookType: 'xlsx', type: 'buffer', cellStyles: true });
++      const dateStamp = new Date().toISOString().split('T')[0];
++      const fileState = selectedState || 'all-states';
++      const filename = `final-report-${fileState.toLowerCase().replace(/\s+/g, '-')}-${dateStamp}.xlsx`;
++
++      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
++      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
++      res.setHeader('Content-Length', buf.length);
++      return res.status(200).send(buf);
++    } catch (error) {
++      console.error('exportFinalReportExcel error:', error);
++      return errorResponse(res, error.message, 500);
++    }
++  }
++
++  /**
++   * Get mentor details for a final report district row
++   * GET /api/admin/final-report/mentor-details?state=GUJARAT&district=RAJKOT&pincode=360001
++   */
++  async getFinalReportMentorDetails(req, res) {
++    try {
++      const { state, district, pincode } = req.query;
++
++      if (!state || !district) {
++        return errorResponse(res, 'state and district are required', 400);
++      }
++
++      const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++      const query = {
++        state: { $regex: `^${escapeRegex(state)}$`, $options: 'i' },
++        district: { $regex: `^${escapeRegex(district)}$`, $options: 'i' }
++      };
++      if (pincode) query.pincode = String(pincode);
++
++      const wells = await Well.find(query)
++        .select('mentorId studentId mentorApprovalStatus createdAt')
++        .populate('mentorId', 'name email phone profile institutionId pid institutionName isActive assignedStudents')
++        .populate('studentId', 'name email')
++        .lean();
++
++      const mentorMap = new Map();
++
++      wells.forEach((well) => {
++        const mentor = well.mentorId;
++        if (!mentor?._id) return;
++
++        const id = String(mentor._id);
++        if (!mentorMap.has(id)) {
++          mentorMap.set(id, {
++            _id: id,
++            name: mentor.name || '',
++            email: mentor.email || '',
++            phone: mentor.phone || mentor.profile?.phone || '',
++            institutionId: mentor.pid || mentor.institutionId || '',
++            institutionName: mentor.institutionName || '',
++            isActive: mentor.isActive !== false,
++            assignedStudents: Array.isArray(mentor.assignedStudents) ? mentor.assignedStudents.length : 0,
++            totalGig: 0,
++            approvedGig: 0,
++            pendingGig: 0,
++            rejectedGig: 0,
++            students: new Set()
++          });
++        }
++
++        const item = mentorMap.get(id);
++        item.totalGig += 1;
++        if (well.studentId?._id) item.students.add(String(well.studentId._id));
++
++        if (well.mentorApprovalStatus === 'approved') item.approvedGig += 1;
++        else if (well.mentorApprovalStatus === 'rejected') item.rejectedGig += 1;
++        else item.pendingGig += 1;
++      });
++
++      const mentors = Array.from(mentorMap.values()).map((mentor) => ({
++        ...mentor,
++        students: mentor.students.size
++      })).sort((a, b) => a.name.localeCompare(b.name));
++
++      return successResponse(
++        res,
++        {
++          state: String(state).toUpperCase(),
++          district: String(district).toUpperCase(),
++          pincode: pincode || '',
++          mentors,
++          total: mentors.length
++        },
++        'Mentor details retrieved successfully'
++      );
++    } catch (error) {
++      console.error('getFinalReportMentorDetails error:', error);
++      return errorResponse(res, error.message, 500);
++    }
++  }
++
+   /**
+    * Download Excel template for bulk teacher upload
+    * GET /api/admin/teachers/template
+@@ -1131,10 +2095,10 @@ class AdminController {
+       // Build a workbook with header row + 3 example rows
+       const wb = xlsx.utils.book_new();
+       const data = [
+-        ['Name', 'Phone Number', 'Institute Name', 'Institute PID', 'Email'],
+-        ['Dr. Rajesh Kumar', '9876543210', 'Indian Institute of Technology Delhi', 'IIT-DELHI-001', 'rajesh.kumar@iitd.ac.in'],
+-        ['Prof. Priya Sharma', '9123456789', 'National Institute of Technology Trichy', 'NIT-TRICHY-002', 'priya.sharma@nitt.edu'],
+-        ['Dr. Amit Patel', '9988776655', 'Birla Institute of Technology Mesra', 'BIT-MESRA-003', 'amit.patel@bitmesra.ac.in'],
++        ['Name', 'Phone Number', 'Institute Name', 'Institute PID', 'City', 'State', 'Email'],
++        ['Dr. Rajesh Kumar', '9876543210', 'Indian Institute of Technology Delhi', 'IIT-DELHI-001', 'Jaipur', 'RAJASTHAN', 'rajesh.kumar@iitd.ac.in'],
++        ['Prof. Priya Sharma', '9123456789', 'National Institute of Technology Trichy', 'NIT-TRICHY-002', 'Ahmedabad', 'GUJARAT', 'priya.sharma@nitt.edu'],
++        ['Dr. Amit Patel', '9988776655', 'Birla Institute of Technology Mesra', 'BIT-MESRA-003', 'Ranchi', 'JHARKHAND', 'amit.patel@bitmesra.ac.in'],
+       ];
+       const ws = xlsx.utils.aoa_to_sheet(data);
+ 
+@@ -1144,11 +2108,24 @@ class AdminController {
+         { wch: 15 }, // Phone Number
+         { wch: 50 }, // Institute Name
+         { wch: 20 }, // Institute PID
++        { wch: 18 }, // City
++        { wch: 18 }, // State
+         { wch: 35 }, // Email
+       ];
+ 
+       xlsx.utils.book_append_sheet(wb, ws, 'Teachers');
+ 
++      const instructions = [
++        ['Instruction', 'Details'],
++        ['Required columns', 'Name, Phone Number, Institute Name, Institute PID, Email'],
++        ['Profile/location columns', 'City and State are saved in the mentor profile and used by reports.'],
++        ['State format', 'Use consistent state names such as GUJARAT, RAJASTHAN, DELHI. Uploaded state values are trimmed and stored uppercase.'],
++        ['Backward compatibility', 'Older files without City/State are accepted; blank values are saved as empty profile fields.']
++      ];
++      const instructionSheet = xlsx.utils.aoa_to_sheet(instructions);
++      instructionSheet['!cols'] = [{ wch: 26 }, { wch: 100 }];
++      xlsx.utils.book_append_sheet(wb, instructionSheet, 'Instructions');
++
+       const buf = xlsx.write(wb, { bookType: 'xlsx', type: 'buffer' });
+ 
+       res.setHeader('Content-Disposition', 'attachment; filename="teacher_upload_template.xlsx"');
+@@ -1166,7 +2143,7 @@ class AdminController {
+    */
+   async getStudentsWithWells(req, res) {
+     try {
+-      const { page = 1, limit = 20, search, status } = req.query;
++      const { page = 1, limit = 20, search, status, state } = req.query;
+ 
+       console.log(`📊 [STUDENTS WITH WELLS] Fetching grouped data - page: ${page}, limit: ${limit}, search: ${search}, status: ${status}`);
+ 
+@@ -1175,6 +2152,9 @@ class AdminController {
+       if (status && status !== 'all') {
+         wellMatch.mentorApprovalStatus = status;
+       }
++      if (state && state !== 'all') {
++        wellMatch.state = { $regex: `^${escapeRegex(String(state).trim())}$`, $options: 'i' };
++      }
+ 
+       console.log('📊 [STUDENTS WITH WELLS] Well match filter:', JSON.stringify(wellMatch));
+ 
+@@ -1230,11 +2210,20 @@ class AdminController {
+             'wells.0': { $exists: true },
+           },
+         },
++        {
++          $lookup: {
++            from: 'users',
++            localField: 'mentorId',
++            foreignField: '_id',
++            as: 'mentorDetails',
++          },
++        },
+         // Add well count
+         {
+           $addFields: {
+             wellCount: { $size: '$wells' },
+             latestWellDate: { $max: '$wells.createdAt' },
++            mentorName: { $arrayElemAt: ['$mentorDetails.name', 0] },
+           },
+         },
+         // Sort by latest well date
+@@ -1276,7 +2265,10 @@ class AdminController {
+           email: 1,
+           institutionId: 1,
+           institutionName: 1,
++          mentorId: 1,
++          mentorName: 1,
+           phone: 1,
++          state: { $ifNull: ['$state', '$aicteProfile.student_state'] },
+           wellCount: 1,
+           latestWellDate: 1,
+           wells: 1,
+@@ -1284,6 +2276,10 @@ class AdminController {
+       });
+ 
+       const students = await User.aggregate(pipeline);
++      const stateOptions = (await Well.distinct('state', { state: { $exists: true, $nin: [null, ''] } }))
++        .map((item) => String(item || '').trim())
++        .filter(Boolean)
++        .sort((a, b) => a.localeCompare(b));
+ 
+       console.log(`✅ [STUDENTS WITH WELLS] Found ${students.length} students with wells (Total in DB: ${total})`);
+       console.log(`📊 [STUDENTS WITH WELLS] Response structure:`, JSON.stringify({
+@@ -1306,6 +2302,7 @@ class AdminController {
+             total,
+             pages: Math.ceil(total / parseInt(limit)),
+           },
++          stateOptions,
+         },
+         'Students with wells retrieved successfully'
+       );
+diff --git a/controllers/authController.js b/controllers/authController.js
+index a7b256a..b532fa3 100644
+--- a/controllers/authController.js
++++ b/controllers/authController.js
+@@ -26,7 +26,7 @@ class AuthController {
+         const roleAllowed =
+           (portal === 'student' && role === 'student') ||
+           (portal === 'mentor' && role === 'mentor') ||
+-          (portal === 'admin' && role === 'admin');
++          (portal === 'admin' && ['admin', 'superadmin'].includes(role));
+ 
+         if (!roleAllowed) {
+           return errorResponse(res, `Access denied for ${portal} portal`, 403);
+@@ -373,4 +373,4 @@ class AuthController {
+   }
+ }
+ 
+-module.exports = new AuthController();
+\ No newline at end of file
++module.exports = new AuthController();
+diff --git a/controllers/profileController.js b/controllers/profileController.js
+new file mode 100644
+index 0000000..316a667
+--- /dev/null
++++ b/controllers/profileController.js
+@@ -0,0 +1,87 @@
++const User = require('../models/User');
++const { successResponse, errorResponse } = require('../utils/response');
++const { USER_ROLES } = require('../utils/constants');
++
++const LOCATION_FIELDS = ['city', 'state'];
++
++const normalizeLocationInput = (body = {}) => {
++  const providedFields = LOCATION_FIELDS.filter((field) =>
++    Object.prototype.hasOwnProperty.call(body, field)
++  );
++
++  if (providedFields.length === 0) {
++    return { error: 'At least one of city or state is required' };
++  }
++
++  const updates = {};
++
++  for (const field of providedFields) {
++    const value = body[field];
++
++    if (typeof value !== 'string') {
++      return { error: `${field} must be a string` };
++    }
++
++    const trimmed = value.trim();
++    if (trimmed.length > 100) {
++      return { error: `${field} cannot exceed 100 characters` };
++    }
++
++    updates[field] = trimmed;
++  }
++
++  return { updates };
++};
++
++const updateLocation = async (req, res) => {
++  try {
++    const role = req.user?.role;
++
++    if (![USER_ROLES.STUDENT, USER_ROLES.MENTOR].includes(role)) {
++      return errorResponse(res, 'Only students and mentors can update profile location', 403);
++    }
++
++    const { updates, error } = normalizeLocationInput(req.body);
++    if (error) {
++      return errorResponse(res, error, 400);
++    }
++
++    const setUpdates = { ...updates };
++
++    if (role === USER_ROLES.STUDENT) {
++      if (updates.city !== undefined) {
++        setUpdates['aicteProfile.student_city'] = updates.city;
++      }
++      if (updates.state !== undefined) {
++        setUpdates['aicteProfile.student_state'] = updates.state;
++      }
++    }
++
++    const updatedUser = await User.findOneAndUpdate(
++      { _id: req.user._id, role },
++      { $set: setUpdates },
++      { new: true, runValidators: true }
++    );
++
++    if (!updatedUser) {
++      return errorResponse(res, 'Profile not found', 404);
++    }
++
++    return successResponse(
++      res,
++      {
++        city: updatedUser.city || '',
++        state: updatedUser.state || '',
++        user: updatedUser
++      },
++      'Profile location updated successfully'
++    );
++  } catch (error) {
++    console.error('Update profile location error:', error);
++    return errorResponse(res, 'Failed to update profile location', 500);
++  }
++};
++
++module.exports = {
++  updateLocation
++};
+diff --git a/controllers/wellController.js b/controllers/wellController.js
+index a1138b0..406e53b 100644
+--- a/controllers/wellController.js
++++ b/controllers/wellController.js
+@@ -102,7 +102,7 @@ class WellController {
+       const { studentId } = req.params;
+       const options = req.validatedQuery;
+ 
+-      const result = await wellService.getStudentWells(studentId, options);
++      const result = await wellService.getStudentWells(studentId, options, req.user);
+ 
+       return paginatedResponse(
+         res,
+@@ -113,6 +113,9 @@ class WellController {
+ 
+     } catch (error) {
+       console.error('Get student wells error:', error);
++      if (error.message === MESSAGES.ERROR.FORBIDDEN) {
++        return errorResponse(res, error.message, 403);
++      }
+       return errorResponse(res, error.message, 500);
+     }
+   }
+@@ -737,4 +740,4 @@ class WellController {
+   }
+ }
+ 
+-module.exports = new WellController();
+\ No newline at end of file
++module.exports = new WellController();
+diff --git a/models/User.js b/models/User.js
+index 1bb7901..7e20001 100644
+--- a/models/User.js
++++ b/models/User.js
+@@ -46,6 +46,16 @@ const userSchema = new mongoose.Schema({
+     maxlength: [250, 'Institution name cannot exceed 250 characters'],
+     default: ''
+   },
++  city: {
++    type: String,
++    trim: true,
++    default: ''
++  },
++  state: {
++    type: String,
++    trim: true,
++    default: ''
++  },
+   pid: {
+     type: String,
+     trim: true,
+@@ -121,6 +131,11 @@ const userSchema = new mongoose.Schema({
+     ref: 'User',
+     default: null
+   },
++  assignmentStatus: {
++    type: String,
++    enum: ['assigned', 'unassigned'],
++    default: 'unassigned'
++  },
+   // Profile information
+   profile: {
+     phone: {
+@@ -171,6 +186,14 @@ const userSchema = new mongoose.Schema({
+     submittedAt: { type: Date }
+   },
+ 
++  deletionInfo: {
++    isDeleted: { type: Boolean, default: false },
++    deletedAt: { type: Date, default: null },
++    deletedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
++    deleteReason: { type: String, trim: true, maxlength: 500, default: '' },
++    previousMentorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
++  },
++
+   // Metadata
+   createdAt: {
+     type: Date,
+@@ -190,7 +213,6 @@ const userSchema = new mongoose.Schema({
+ // email already has unique: true in schema definition
+ userSchema.index({ role: 1 });
+ userSchema.index({ institutionId: 1 });
+-userSchema.index({ pid: 1 });
+ userSchema.index({ isActive: 1 });
+ userSchema.index({ createdAt: -1 });
+ 
+@@ -301,4 +323,4 @@ userSchema.pre('remove', async function(next) {
+ 
+ const User = mongoose.model('User', userSchema);
+ 
+-module.exports = User;
+\ No newline at end of file
++module.exports = User;
+diff --git a/models/Well.js b/models/Well.js
+index 31c138f..27dbd2d 100644
+--- a/models/Well.js
++++ b/models/Well.js
+@@ -217,8 +217,8 @@ const wellSchema = new mongoose.Schema({
+   wellType: {
+     type: String,
+     enum: {
+-      values: Object.values(WELL_TYPES),
+-      message: 'Well type must be one of: stepwell, bore, dug, tube, artesian, open-well, hand-pump, submersible, ring-well'
++      values: ['stepwell', 'dug', 'ring-well', 'open-well', 'artesian'],
++      message: 'Well type must be one of: stepwell, dug, ring-well, open-well, artesian'
+     },
+     required: [true, 'Well type is required']
+   },
+diff --git a/nodemon.json b/nodemon.json
+index adb4355..05a392e 100644
+--- a/nodemon.json
++++ b/nodemon.json
+@@ -11,15 +11,19 @@
+   ],
+   "ignore": [
+     "node_modules/**",
++    "logs",
+     "logs/**",
++    "logs/**/*",
+     "uploads/**",
++    "web-app/**",
++    "mobile-app/**",
+     "aibackend/**",
+     "*.test.js",
+     "scripts/**"
+   ],
+   "ext": "js,json",
+   "delay": 1000,
+-  "verbose": true,
++  "verbose": false,
+   "env": {
+     "NODE_ENV": "development"
+   }
+diff --git a/package-lock.json b/package-lock.json
+index cace7cb..793f34e 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -28,6 +28,7 @@
+         "helmet": "^7.1.0",
+         "joi": "^17.11.0",
+         "jsonwebtoken": "^9.0.2",
++        "mongodb-memory-server": "^8.12.0",
+         "mongoose": "^8.0.3",
+         "morgan": "^1.10.0",
+         "multer": "^1.4.5-lts.1",
+@@ -53,6 +54,426 @@
+         "node": ">=18.0.0"
+       }
+     },
++    "node_modules/@aws-crypto/crc32": {
++      "version": "5.2.0",
++      "resolved": "https://registry.npmjs.org/@aws-crypto/crc32/-/crc32-5.2.0.tgz",
++      "integrity": "sha512-nLbCWqQNgUiwwtFsen1AdzAtvuLRsQS8rYgMuxCrdKf9kOssamGLuPwyTY9wyYblNr9+1XM8v6zoDTPPSIeANg==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-crypto/util": "^5.2.0",
++        "@aws-sdk/types": "^3.222.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=16.0.0"
++      }
++    },
++    "node_modules/@aws-crypto/sha256-browser": {
++      "version": "5.2.0",
++      "resolved": "https://registry.npmjs.org/@aws-crypto/sha256-browser/-/sha256-browser-5.2.0.tgz",
++      "integrity": "sha512-AXfN/lGotSQwu6HNcEsIASo7kWXZ5HYWvfOmSNKDsEqC4OashTp8alTmaz+F7TC2L083SFv5RdB+qU3Vs1kZqw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-crypto/sha256-js": "^5.2.0",
++        "@aws-crypto/supports-web-crypto": "^5.2.0",
++        "@aws-crypto/util": "^5.2.0",
++        "@aws-sdk/types": "^3.222.0",
++        "@aws-sdk/util-locate-window": "^3.0.0",
++        "@smithy/util-utf8": "^2.0.0",
++        "tslib": "^2.6.2"
++      }
++    },
++    "node_modules/@aws-crypto/sha256-js": {
++      "version": "5.2.0",
++      "resolved": "https://registry.npmjs.org/@aws-crypto/sha256-js/-/sha256-js-5.2.0.tgz",
++      "integrity": "sha512-FFQQyu7edu4ufvIZ+OadFpHHOt+eSTBaYaki44c+akjg7qZg9oOQeLlk77F6tSYqjDAFClrHJk9tMf0HdVyOvA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-crypto/util": "^5.2.0",
++        "@aws-sdk/types": "^3.222.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=16.0.0"
++      }
++    },
++    "node_modules/@aws-crypto/supports-web-crypto": {
++      "version": "5.2.0",
++      "resolved": "https://registry.npmjs.org/@aws-crypto/supports-web-crypto/-/supports-web-crypto-5.2.0.tgz",
++      "integrity": "sha512-iAvUotm021kM33eCdNfwIN//F77/IADDSs58i+MDaOqFrVjZo9bAal0NK7HurRuWLLpF1iLX7gbWrjHjeo+YFg==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "tslib": "^2.6.2"
++      }
++    },
++    "node_modules/@aws-crypto/util": {
++      "version": "5.2.0",
++      "resolved": "https://registry.npmjs.org/@aws-crypto/util/-/util-5.2.0.tgz",
++      "integrity": "sha512-4RkU9EsI6ZpBve5fseQlGNUWKMa1RLPQ1dnjnQoe07ldfIzcsGb5hC5W0Dm7u423KWzawlrpbjXBrXCEv9zazQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/types": "^3.222.0",
++        "@smithy/util-utf8": "^2.0.0",
++        "tslib": "^2.6.2"
++      }
++    },
++    "node_modules/@aws-sdk/client-cognito-identity": {
++      "version": "3.1057.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/client-cognito-identity/-/client-cognito-identity-3.1057.0.tgz",
++      "integrity": "sha512-5MliYkp2u0+2arTp5fZIaxl+xmm90LEKv/VeSxhfNQW4t0fvWJrNO429/jchWQenNoDRrOGE59VfbuZUfwFujg==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-crypto/sha256-browser": "5.2.0",
++        "@aws-crypto/sha256-js": "5.2.0",
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/credential-provider-node": "^3.972.47",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/fetch-http-handler": "^5.4.5",
++        "@smithy/node-http-handler": "^4.7.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/core": {
++      "version": "3.974.15",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/core/-/core-3.974.15.tgz",
++      "integrity": "sha512-UpA0rTGW/tHGITcCqHisbuuEPraYg9GG+mWmXjY5+RxZBMLGe6aL9oe0ix50LztwAcPIkGZLH0yWdMIkCM10hw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/types": "^3.973.9",
++        "@aws-sdk/xml-builder": "^3.972.26",
++        "@aws/lambda-invoke-store": "^0.2.2",
++        "@smithy/core": "^3.24.5",
++        "@smithy/signature-v4": "^5.4.5",
++        "@smithy/types": "^4.14.2",
++        "bowser": "^2.11.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-cognito-identity": {
++      "version": "3.972.38",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-cognito-identity/-/credential-provider-cognito-identity-3.972.38.tgz",
++      "integrity": "sha512-OHkK6xOx/IHkSbQdDWxnVCLU+j28EFl8wyWgBILQDFAPY8n240C/O4gjmFx+zFU12lL8njgJQ5GWAIWq88CnSQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-env": {
++      "version": "3.972.41",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-env/-/credential-provider-env-3.972.41.tgz",
++      "integrity": "sha512-n1EbJ98yvPWWdHZZv8bRBMqqDQJrtgtxyJ4xLy2Uqrh25BCOZQ7nnS1CsFXvuH8r0b0KVHDZEGEH5FxmEMP8jg==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-http": {
++      "version": "3.972.43",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-http/-/credential-provider-http-3.972.43.tgz",
++      "integrity": "sha512-TT76RN1NkI9WoyZqCNxOw6/WBMF7pYOTJcXbMokNFU+euSG40Kaf/t/FhDACVZWP+43wEM6ZynIPIkzS1wR1iA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/fetch-http-handler": "^5.4.5",
++        "@smithy/node-http-handler": "^4.7.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-ini": {
++      "version": "3.972.46",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-ini/-/credential-provider-ini-3.972.46.tgz",
++      "integrity": "sha512-hvcgcwOiS0nb2XFb5Op1Pz/vYaWz5K8kKullziGpdNRuG0NwzRXseuPt2CoBqknHGaSPVesu1aOn2OcctEYdCA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/credential-provider-env": "^3.972.41",
++        "@aws-sdk/credential-provider-http": "^3.972.43",
++        "@aws-sdk/credential-provider-login": "^3.972.45",
++        "@aws-sdk/credential-provider-process": "^3.972.41",
++        "@aws-sdk/credential-provider-sso": "^3.972.45",
++        "@aws-sdk/credential-provider-web-identity": "^3.972.45",
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/credential-provider-imds": "^4.3.6",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-login": {
++      "version": "3.972.45",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-login/-/credential-provider-login-3.972.45.tgz",
++      "integrity": "sha512-MZQv4SNjByk1iOKmrqmzcUF/uCB05wjvEHyXKxmGQTUANTIVayX6HPUF0bzkWLvtnkH7sAn9kUCfkXbSpj9sDA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-node": {
++      "version": "3.972.47",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-node/-/credential-provider-node-3.972.47.tgz",
++      "integrity": "sha512-HrId+C0DWA5qDIyLG64/kjUB2RNtPypxmABnIctK+TA1P1kHlOYoE/Wf5T5tKOMKgb08P7k/zNyhvfJ3lh5Oag==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/credential-provider-env": "^3.972.41",
++        "@aws-sdk/credential-provider-http": "^3.972.43",
++        "@aws-sdk/credential-provider-ini": "^3.972.46",
++        "@aws-sdk/credential-provider-process": "^3.972.41",
++        "@aws-sdk/credential-provider-sso": "^3.972.45",
++        "@aws-sdk/credential-provider-web-identity": "^3.972.45",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/credential-provider-imds": "^4.3.6",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-process": {
++      "version": "3.972.41",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-process/-/credential-provider-process-3.972.41.tgz",
++      "integrity": "sha512-7I/n1zkysouLOWvkEhjNEP4vMnD2v4kzzr3/3QBdrripEpn7ap1/I5DF3Hou1SUqkKWo1f3oPGMyFAA1FAMvsQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-sso": {
++      "version": "3.972.45",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-sso/-/credential-provider-sso-3.972.45.tgz",
++      "integrity": "sha512-oHgbz/eFD8IKiksqDsz9ZMU4A59BpQq4QwJedBnGD80ZqYcHPPHZBwjBnxLVkB7iRVVHWpDclR8yWdD2PkQIUA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/token-providers": "3.1056.0",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-provider-web-identity": {
++      "version": "3.972.45",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-provider-web-identity/-/credential-provider-web-identity-3.972.45.tgz",
++      "integrity": "sha512-CDhzKdb2onv5bpnjn/acgdNmJOQthPDLsPizU7rZflsEcgMMp8Mlri+U5hdxf8ldvZJpvM3vLU6D56vfJm5AMQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/credential-providers": {
++      "version": "3.1057.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/credential-providers/-/credential-providers-3.1057.0.tgz",
++      "integrity": "sha512-rbrEHtz11g0kxsSkYr3fx2HABNNblp4AhB2MgPvJHgYOWfJ2eBviU7Mvoaef0PW8QH6lbZDfJcnM7eKvtvz3sw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/client-cognito-identity": "3.1057.0",
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/credential-provider-cognito-identity": "^3.972.38",
++        "@aws-sdk/credential-provider-env": "^3.972.41",
++        "@aws-sdk/credential-provider-http": "^3.972.43",
++        "@aws-sdk/credential-provider-ini": "^3.972.46",
++        "@aws-sdk/credential-provider-login": "^3.972.45",
++        "@aws-sdk/credential-provider-node": "^3.972.47",
++        "@aws-sdk/credential-provider-process": "^3.972.41",
++        "@aws-sdk/credential-provider-sso": "^3.972.45",
++        "@aws-sdk/credential-provider-web-identity": "^3.972.45",
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/credential-provider-imds": "^4.3.6",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/nested-clients": {
++      "version": "3.997.13",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/nested-clients/-/nested-clients-3.997.13.tgz",
++      "integrity": "sha512-2pA6eyb5nSo/ZD2cayhOTEMoGQYgspq0RI05GDLkzQ3ajZ6isS6waV6E92Am/hz4LIlLUTrbwPLurJ/fuiHvkg==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-crypto/sha256-browser": "5.2.0",
++        "@aws-crypto/sha256-js": "5.2.0",
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/signature-v4-multi-region": "^3.996.30",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/fetch-http-handler": "^5.4.5",
++        "@smithy/node-http-handler": "^4.7.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/signature-v4-multi-region": {
++      "version": "3.996.30",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/signature-v4-multi-region/-/signature-v4-multi-region-3.996.30.tgz",
++      "integrity": "sha512-HULDLMVzkmTSEv6//7kx2kRevp/VYUpm8hJNNFbmhxDn0fUiGTxVcM9yg31TukvTq8nyOBDUN2gH0o5IRbKjdw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/signature-v4": "^5.4.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/token-providers": {
++      "version": "3.1056.0",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/token-providers/-/token-providers-3.1056.0.tgz",
++      "integrity": "sha512-81duvlltQlsfn5K+o8zILcystBRdbT1G2JJYVCML5NZHBz4CL/zf+sAemCtBh/uh6RQUMyInGeZLQ7/8igZhbA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-sdk/core": "^3.974.15",
++        "@aws-sdk/nested-clients": "^3.997.13",
++        "@aws-sdk/types": "^3.973.9",
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/types": {
++      "version": "3.973.9",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/types/-/types-3.973.9.tgz",
++      "integrity": "sha512-kuBfgQVdcz5Bmapc4A13YbpVw/pXkesfhetcFYwbntqas8sF41OHyd4o28+/TG2ZQdHBsv90Lsu5y6oitvYCdg==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/util-locate-window": {
++      "version": "3.965.5",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/util-locate-window/-/util-locate-window-3.965.5.tgz",
++      "integrity": "sha512-WhlJNNINQB+9qtLtZJcpQdgZw3SCDCpXdUJP7cToGwHbCWCnRckGlc6Bx/OhWwIYFNAn+FIydY8SZ0QmVu3xTQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws-sdk/xml-builder": {
++      "version": "3.972.26",
++      "resolved": "https://registry.npmjs.org/@aws-sdk/xml-builder/-/xml-builder-3.972.26.tgz",
++      "integrity": "sha512-cDbrqvDS73whl6YAPSPq0U6whzG6UWI9PuWh0wrUuGoZexhWEqhdunbukV7iBoaWnFV1AODutM5hOD6rtn439g==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/types": "^4.14.2",
++        "fast-xml-parser": "5.7.3",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=20.0.0"
++      }
++    },
++    "node_modules/@aws/lambda-invoke-store": {
++      "version": "0.2.4",
++      "resolved": "https://registry.npmjs.org/@aws/lambda-invoke-store/-/lambda-invoke-store-0.2.4.tgz",
++      "integrity": "sha512-iY8yvjE0y651BixKNPgmv1WrQc+GZ142sb0z4gYnChDDY2YqI4P/jsSopBWrKfAt7LOJAkOXt7rC/hms+WclQQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/@azure/abort-controller": {
+       "version": "2.1.2",
+       "resolved": "https://registry.npmjs.org/@azure/abort-controller/-/abort-controller-2.1.2.tgz",
+@@ -1752,6 +2173,18 @@
+         "url": "https://paulmillr.com/funding/"
+       }
+     },
++    "node_modules/@nodable/entities": {
++      "version": "2.1.1",
++      "resolved": "https://registry.npmjs.org/@nodable/entities/-/entities-2.1.1.tgz",
++      "integrity": "sha512-Pig3HxDIoMgjdEH8OCf/dkcTmLFjJRjWuq8jSnklu284/TKOPibSRERmOykiwmyXTtv61mP+44f3GMx0tLAyjg==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/nodable"
++        }
++      ],
++      "license": "MIT"
++    },
+     "node_modules/@paralleldrive/cuid2": {
+       "version": "2.3.1",
+       "resolved": "https://registry.npmjs.org/@paralleldrive/cuid2/-/cuid2-2.3.1.tgz",
+@@ -1932,6 +2365,135 @@
+         "@sinonjs/commons": "^3.0.0"
+       }
+     },
++    "node_modules/@smithy/core": {
++      "version": "3.24.5",
++      "resolved": "https://registry.npmjs.org/@smithy/core/-/core-3.24.5.tgz",
++      "integrity": "sha512-Kt8phUg45M15EjhYAbZ+fFikYneijLu9Liugz8ZsYz2i8j0hzGv27LWKpEHYRfvj+LyCOSijpcR/2i8RouV+cA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@aws-crypto/crc32": "5.2.0",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/credential-provider-imds": {
++      "version": "4.3.6",
++      "resolved": "https://registry.npmjs.org/@smithy/credential-provider-imds/-/credential-provider-imds-4.3.6.tgz",
++      "integrity": "sha512-tHhdiWZfG1ZIh2YcRfPJmY2gHcBmqbAzqm3ER4TIDFYsSEqTD5tICT7cgQ/kI8LRakxp12myOYyK68XPn7MnHw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/fetch-http-handler": {
++      "version": "5.4.5",
++      "resolved": "https://registry.npmjs.org/@smithy/fetch-http-handler/-/fetch-http-handler-5.4.5.tgz",
++      "integrity": "sha512-SK3VMeH0fibgdTg2QeB+O4p7Yy/2E5HBOHJeC58FshkDdeuX8lOgO7PfjYfLyPLP1ch55j91cQqKBzDS0mRjSQ==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/is-array-buffer": {
++      "version": "2.2.0",
++      "resolved": "https://registry.npmjs.org/@smithy/is-array-buffer/-/is-array-buffer-2.2.0.tgz",
++      "integrity": "sha512-GGP3O9QFD24uGeAXYUjwSTXARoqpZykHadOmA8G5vfJPK0/DC67qa//0qvqrJzL1xc8WQWX7/yc7fwudjPHPhA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=14.0.0"
++      }
++    },
++    "node_modules/@smithy/node-http-handler": {
++      "version": "4.7.5",
++      "resolved": "https://registry.npmjs.org/@smithy/node-http-handler/-/node-http-handler-4.7.5.tgz",
++      "integrity": "sha512-3dA9TQ+ybRSZ/m0wnbZhiBy4Dezjgq1Ib/ZZrYTpJDBgpoLLU/SDzZc/g0x0MNAdOJe1wPcM+x2PBRmoOur+Sw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/signature-v4": {
++      "version": "5.4.5",
++      "resolved": "https://registry.npmjs.org/@smithy/signature-v4/-/signature-v4-5.4.5.tgz",
++      "integrity": "sha512-QBJKWGqIknH0dc9LWpfH1mkdokAx6iXYN3UcQ3eY6uIEyScuoQAhfl94ge7ozUy9WgFUdE8xsvwBjaYBbWmPNA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/core": "^3.24.5",
++        "@smithy/types": "^4.14.2",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/types": {
++      "version": "4.14.2",
++      "resolved": "https://registry.npmjs.org/@smithy/types/-/types-4.14.2.tgz",
++      "integrity": "sha512-P+otAxbV4CqBybp7EkcJCrig63yE2E7PuNVOmilVMRcx/O+QDzGULTrKsq4DV13gSfak9ObPrWaHl/9bL5YcWw==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
++    "node_modules/@smithy/util-buffer-from": {
++      "version": "2.2.0",
++      "resolved": "https://registry.npmjs.org/@smithy/util-buffer-from/-/util-buffer-from-2.2.0.tgz",
++      "integrity": "sha512-IJdWBbTcMQ6DA0gdNhh/BwrLkDR+ADW5Kr1aZmd4k3DIF6ezMV4R2NIAmT08wQJ3yUK82thHWmC/TnK/wpMMIA==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/is-array-buffer": "^2.2.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=14.0.0"
++      }
++    },
++    "node_modules/@smithy/util-utf8": {
++      "version": "2.3.0",
++      "resolved": "https://registry.npmjs.org/@smithy/util-utf8/-/util-utf8-2.3.0.tgz",
++      "integrity": "sha512-R8Rdn8Hy72KKcebgLiv8jQcQkXoLMOGGv5uI1/k0l+snqkOzQ1R0ChUBCxWMlBsFMekWjq0wRudIweFs7sKT5A==",
++      "license": "Apache-2.0",
++      "optional": true,
++      "dependencies": {
++        "@smithy/util-buffer-from": "^2.2.0",
++        "tslib": "^2.6.2"
++      },
++      "engines": {
++        "node": ">=14.0.0"
++      }
++    },
+     "node_modules/@so-ric/colorspace": {
+       "version": "1.1.6",
+       "resolved": "https://registry.npmjs.org/@so-ric/colorspace/-/colorspace-1.1.6.tgz",
+@@ -2080,7 +2642,6 @@
+       "version": "25.2.3",
+       "resolved": "https://registry.npmjs.org/@types/node/-/node-25.2.3.tgz",
+       "integrity": "sha512-m0jEgYlYz+mDJZ2+F4v8D1AyQb+QzsNqRuI7xg1VQX/KlKS0qT9r1Mo16yo5F/MtifXFgaofIFsdFMox2SxIbQ==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "undici-types": "~7.16.0"
+@@ -2276,6 +2837,15 @@
+       "integrity": "sha512-htCUDlxyyCLMgaM3xXg0C0LW2xqfuQ6p05pCEIsXuyQ+a1koYKTuBMzRNwmybfLgvJDMd0r1LTn4+E0Ti6C2AA==",
+       "license": "MIT"
+     },
++    "node_modules/async-mutex": {
++      "version": "0.3.2",
++      "resolved": "https://registry.npmjs.org/async-mutex/-/async-mutex-0.3.2.tgz",
++      "integrity": "sha512-HuTK7E7MT7jZEh1P9GtRW9+aTWiDWWi9InbZ5hjxrnRa39KS4BW04+xLBhYNS2aXhHUIKZSw3gj4Pn1pj+qGAA==",
++      "license": "MIT",
++      "dependencies": {
++        "tslib": "^2.3.1"
++      }
++    },
+     "node_modules/asynckit": {
+       "version": "0.4.0",
+       "resolved": "https://registry.npmjs.org/asynckit/-/asynckit-0.4.0.tgz",
+@@ -2529,6 +3099,55 @@
+         "url": "https://github.com/sponsors/sindresorhus"
+       }
+     },
++    "node_modules/bl": {
++      "version": "4.1.0",
++      "resolved": "https://registry.npmjs.org/bl/-/bl-4.1.0.tgz",
++      "integrity": "sha512-1W07cM9gS6DcLperZfFSj+bWLtaPGSOHWhPiGzXmvVJbRLdG82sH/Kn8EtW1VqWVA54AKf2h5k5BbnIbwF3h6w==",
++      "license": "MIT",
++      "dependencies": {
++        "buffer": "^5.5.0",
++        "inherits": "^2.0.4",
++        "readable-stream": "^3.4.0"
++      }
++    },
++    "node_modules/bl/node_modules/buffer": {
++      "version": "5.7.1",
++      "resolved": "https://registry.npmjs.org/buffer/-/buffer-5.7.1.tgz",
++      "integrity": "sha512-EHcyIPBQ4BSGlvjB16k5KgAJ27CIsHY/2JBmCRReo48y9rQ3MaUzWX3KVlBa4U7MyX02HdVj0K7C3WaB3ju7FQ==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/feross"
++        },
++        {
++          "type": "patreon",
++          "url": "https://www.patreon.com/feross"
++        },
++        {
++          "type": "consulting",
++          "url": "https://feross.org/support"
++        }
++      ],
++      "license": "MIT",
++      "dependencies": {
++        "base64-js": "^1.3.1",
++        "ieee754": "^1.1.13"
++      }
++    },
++    "node_modules/bl/node_modules/readable-stream": {
++      "version": "3.6.2",
++      "resolved": "https://registry.npmjs.org/readable-stream/-/readable-stream-3.6.2.tgz",
++      "integrity": "sha512-9u/sniCrY3D5WdsERHzHE4G2YCXqoG5FTHUiCC4SIbr6XcLZBY05ya9EKjYek9O5xOAwjGq+1JdGBAS7Q9ScoA==",
++      "license": "MIT",
++      "dependencies": {
++        "inherits": "^2.0.3",
++        "string_decoder": "^1.1.1",
++        "util-deprecate": "^1.0.1"
++      },
++      "engines": {
++        "node": ">= 6"
++      }
++    },
+     "node_modules/body-parser": {
+       "version": "1.20.4",
+       "resolved": "https://registry.npmjs.org/body-parser/-/body-parser-1.20.4.tgz",
+@@ -2553,6 +3172,13 @@
+         "npm": "1.2.8000 || >= 1.4.16"
+       }
+     },
++    "node_modules/bowser": {
++      "version": "2.14.1",
++      "resolved": "https://registry.npmjs.org/bowser/-/bowser-2.14.1.tgz",
++      "integrity": "sha512-tzPjzCxygAKWFOJP011oxFHs57HzIhOEracIgAePE4pqB3LikALKnSzUyU4MGs9/iCEUuHlAJTjTc5M+u7YEGg==",
++      "license": "MIT",
++      "optional": true
++    },
+     "node_modules/brace-expansion": {
+       "version": "1.1.12",
+       "resolved": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-1.1.12.tgz",
+@@ -2641,6 +3267,15 @@
+         "isarray": "^1.0.0"
+       }
+     },
++    "node_modules/buffer-crc32": {
++      "version": "0.2.13",
++      "resolved": "https://registry.npmjs.org/buffer-crc32/-/buffer-crc32-0.2.13.tgz",
++      "integrity": "sha512-VO9Ht/+p3SN7SKWqcrgEzjGbRSJYTx+Q1pTQC0wrWqHx0vpJraQ6GtHx8tvcg1rlK1byhU5gccxgOgj7B0TDkQ==",
++      "license": "MIT",
++      "engines": {
++        "node": "*"
++      }
++    },
+     "node_modules/buffer-equal-constant-time": {
+       "version": "1.0.1",
+       "resolved": "https://registry.npmjs.org/buffer-equal-constant-time/-/buffer-equal-constant-time-1.0.1.tgz",
+@@ -2968,6 +3603,12 @@
+       "integrity": "sha512-GpVkmM8vF2vQUkj2LvZmD35JxeJOLCwJ9cUkugyk2nuhbv3+mJvpLYYt+0+USMxE+oj+ey/lJEnhZw75x/OMcQ==",
+       "license": "MIT"
+     },
++    "node_modules/commondir": {
++      "version": "1.0.1",
++      "resolved": "https://registry.npmjs.org/commondir/-/commondir-1.0.1.tgz",
++      "integrity": "sha512-W9pAhw0ja1Edb5GVdIF1mjZw/ASI0AlShXM83UUGe2DVr5TdAPEA1OA8m/g8zWp9x6On7gqufY+FatDbC3MDQg==",
++      "license": "MIT"
++    },
+     "node_modules/component-emitter": {
+       "version": "1.3.1",
+       "resolved": "https://registry.npmjs.org/component-emitter/-/component-emitter-1.3.1.tgz",
+@@ -3360,6 +4001,15 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/end-of-stream": {
++      "version": "1.4.5",
++      "resolved": "https://registry.npmjs.org/end-of-stream/-/end-of-stream-1.4.5.tgz",
++      "integrity": "sha512-ooEGc6HP26xXq/N+GCGOT0JKCLDGrq2bQUZrQ7gyrJiZANJ/8YDTxTpQBXGMn+WbIQXNVpyWymm7KYVICQnyOg==",
++      "license": "MIT",
++      "dependencies": {
++        "once": "^1.4.0"
++      }
++    },
+     "node_modules/error-ex": {
+       "version": "1.3.4",
+       "resolved": "https://registry.npmjs.org/error-ex/-/error-ex-1.3.4.tgz",
+@@ -3666,10 +4316,26 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/fast-xml-builder": {
++      "version": "1.2.0",
++      "resolved": "https://registry.npmjs.org/fast-xml-builder/-/fast-xml-builder-1.2.0.tgz",
++      "integrity": "sha512-00aAWieqff+ZJhsXA4g1g7M8k+7AYoMUUHF+/zFb5U6Uv/P0Vl4QZo84/IcufzYalLuEj9928bXN9PbbFzMF0Q==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/NaturalIntelligence"
++        }
++      ],
++      "license": "MIT",
++      "dependencies": {
++        "path-expression-matcher": "^1.5.0",
++        "xml-naming": "^0.1.0"
++      }
++    },
+     "node_modules/fast-xml-parser": {
+-      "version": "5.3.6",
+-      "resolved": "https://registry.npmjs.org/fast-xml-parser/-/fast-xml-parser-5.3.6.tgz",
+-      "integrity": "sha512-QNI3sAvSvaOiaMl8FYU4trnEzCwiRr8XMWgAHzlrWpTSj+QaCSvOf1h82OEP1s4hiAXhnbXSyFWCf4ldZzZRVA==",
++      "version": "5.7.3",
++      "resolved": "https://registry.npmjs.org/fast-xml-parser/-/fast-xml-parser-5.7.3.tgz",
++      "integrity": "sha512-C0AaNuC+mscy6vrAQKAc/rMq+zAPHodfHGZu4sGVehvAQt/JLG1O5zEcYcXSY5zSqr4YVgxsB+pHXTq0i7eDlg==",
+       "funding": [
+         {
+           "type": "github",
+@@ -3678,7 +4344,10 @@
+       ],
+       "license": "MIT",
+       "dependencies": {
+-        "strnum": "^2.1.2"
++        "@nodable/entities": "^2.1.0",
++        "fast-xml-builder": "^1.1.7",
++        "path-expression-matcher": "^1.5.0",
++        "strnum": "^2.2.3"
+       },
+       "bin": {
+         "fxparser": "src/cli/cli.js"
+@@ -3715,6 +4384,15 @@
+       "integrity": "sha512-b2XGFAFdWZWg0phtAWLHCk836A1Xann+I+Dgd3Gk64MHKZO44FfoD1KxyvbSh0qZsIoXQGGlVztIY+oitJPpRQ==",
+       "license": "MIT"
+     },
++    "node_modules/fd-slicer": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/fd-slicer/-/fd-slicer-1.1.0.tgz",
++      "integrity": "sha512-cE1qsB/VwyQozZ+q1dGxR8LBYNZeofhEdUNGSMbQD3Gw2lAzX9Zb3uIU6Ebc/Fmyjo9AWWfnn0AUCHqtevs/8g==",
++      "license": "MIT",
++      "dependencies": {
++        "pend": "~1.2.0"
++      }
++    },
+     "node_modules/fecha": {
+       "version": "4.2.3",
+       "resolved": "https://registry.npmjs.org/fecha/-/fecha-4.2.3.tgz",
+@@ -3767,11 +4445,42 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/find-cache-dir": {
++      "version": "3.3.2",
++      "resolved": "https://registry.npmjs.org/find-cache-dir/-/find-cache-dir-3.3.2.tgz",
++      "integrity": "sha512-wXZV5emFEjrridIgED11OoUKLxiYjAcqot/NJdAkOhlJ+vGzwhOAfcG5OX1jP+S0PcjEn8bdMJv+g2jwQ3Onig==",
++      "license": "MIT",
++      "dependencies": {
++        "commondir": "^1.0.1",
++        "make-dir": "^3.0.2",
++        "pkg-dir": "^4.1.0"
++      },
++      "engines": {
++        "node": ">=8"
++      },
++      "funding": {
++        "url": "https://github.com/avajs/find-cache-dir?sponsor=1"
++      }
++    },
++    "node_modules/find-cache-dir/node_modules/make-dir": {
++      "version": "3.1.0",
++      "resolved": "https://registry.npmjs.org/make-dir/-/make-dir-3.1.0.tgz",
++      "integrity": "sha512-g3FeP20LNwhALb/6Cz6Dd4F2ngze0jz7tbzrD2wAV+o9FeNHe4rL+yK2md0J/fiSf1sa1ADhXqi5+oVwOM/eGw==",
++      "license": "MIT",
++      "dependencies": {
++        "semver": "^6.0.0"
++      },
++      "engines": {
++        "node": ">=8"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
+     "node_modules/find-up": {
+       "version": "4.1.0",
+       "resolved": "https://registry.npmjs.org/find-up/-/find-up-4.1.0.tgz",
+       "integrity": "sha512-PpOwAdQ/YlXQ2vj8a3h8IipDuYRi3wceVQQGYWxNINccq40Anw7BlsEXCMbt1Zt+OLA6Fq9suIpIWD0OsnISlw==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "locate-path": "^5.0.0",
+@@ -3881,6 +4590,12 @@
+         "node": ">= 0.6"
+       }
+     },
++    "node_modules/fs-constants": {
++      "version": "1.0.0",
++      "resolved": "https://registry.npmjs.org/fs-constants/-/fs-constants-1.0.0.tgz",
++      "integrity": "sha512-y6OAwoSIf7FyjMIv94u+b5rdheZEjzR63GTyZJm5qh4Bi+2YgwLCcI/fPFZkL5PSixOt6ZNKm+w+Hfp/Bciwow==",
++      "license": "MIT"
++    },
+     "node_modules/fs.realpath": {
+       "version": "1.0.0",
+       "resolved": "https://registry.npmjs.org/fs.realpath/-/fs.realpath-1.0.0.tgz",
+@@ -3975,6 +4690,18 @@
+         "node": ">=8.0.0"
+       }
+     },
++    "node_modules/get-port": {
++      "version": "5.1.1",
++      "resolved": "https://registry.npmjs.org/get-port/-/get-port-5.1.1.tgz",
++      "integrity": "sha512-g/Q1aTSDOxFpchXC4i8ZWvxA1lnPqx/JHqcpIw0/LX9T8x/GBbi6YnlN5nhaKIFkT8oFsscUKgDJYxfwfS6QsQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=8"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
+     "node_modules/get-proto": {
+       "version": "1.0.1",
+       "resolved": "https://registry.npmjs.org/get-proto/-/get-proto-1.0.1.tgz",
+@@ -4457,6 +5184,15 @@
+         "loose-envify": "^1.0.0"
+       }
+     },
++    "node_modules/ip-address": {
++      "version": "10.2.0",
++      "resolved": "https://registry.npmjs.org/ip-address/-/ip-address-10.2.0.tgz",
++      "integrity": "sha512-/+S6j4E9AHvW9SWMSEY9Xfy66O5PWvVEJ08O0y5JGyEKQpojb0K0GKpz/v5HJ/G0vi3D2sjGK78119oXZeE0qA==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 12"
++      }
++    },
+     "node_modules/ipaddr.js": {
+       "version": "1.9.1",
+       "resolved": "https://registry.npmjs.org/ipaddr.js/-/ipaddr.js-1.9.1.tgz",
+@@ -5576,7 +6312,6 @@
+       "version": "5.0.0",
+       "resolved": "https://registry.npmjs.org/locate-path/-/locate-path-5.0.0.tgz",
+       "integrity": "sha512-t7hw9pI+WvuwNJXwk5zVHpyhIqzg2qTlklJOf0mVxGSbe3Fp2VieZcduNYjaLDoy6p9uGpQEGWG87WpMKlNq8g==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "p-locate": "^4.1.0"
+@@ -5717,7 +6452,19 @@
+       "integrity": "sha512-/IXtbwEk5HTPyEwyKX6hGkYXxM9nbj64B+ilVJnC/R6B0pH5G4V3b0pVbL7DBj4tkhBAppbQUlf6F6Xl9LHu1g==",
+       "license": "MIT",
+       "engines": {
+-        "node": ">= 0.4"
++        "node": ">= 0.4"
++      }
++    },
++    "node_modules/md5-file": {
++      "version": "5.0.0",
++      "resolved": "https://registry.npmjs.org/md5-file/-/md5-file-5.0.0.tgz",
++      "integrity": "sha512-xbEFXCYVWrSx/gEKS1VPlg84h/4L20znVIulKw6kMfmBUAZNAnF00eczz9ICMl+/hjQGo5KSXRxbL/47X3rmMw==",
++      "license": "MIT",
++      "bin": {
++        "md5-file": "cli.js"
++      },
++      "engines": {
++        "node": ">=10.13.0"
+       }
+     },
+     "node_modules/media-typer": {
+@@ -5913,6 +6660,240 @@
+         "whatwg-url": "^14.1.0 || ^13.0.0"
+       }
+     },
++    "node_modules/mongodb-memory-server": {
++      "version": "8.16.1",
++      "resolved": "https://registry.npmjs.org/mongodb-memory-server/-/mongodb-memory-server-8.16.1.tgz",
++      "integrity": "sha512-Zje3i+xKN+nxALkOOraDfIvc9X8mNy979IvJdjUghvf5PbwvX5ZPr5gUtCcmzz2VRj97WsZbdUSkxny+GXZTIA==",
++      "hasInstallScript": true,
++      "license": "MIT",
++      "dependencies": {
++        "mongodb-memory-server-core": "8.16.1",
++        "tslib": "^2.6.1"
++      },
++      "engines": {
++        "node": ">=12.22.0"
++      }
++    },
++    "node_modules/mongodb-memory-server-core": {
++      "version": "8.16.1",
++      "resolved": "https://registry.npmjs.org/mongodb-memory-server-core/-/mongodb-memory-server-core-8.16.1.tgz",
++      "integrity": "sha512-skRGr7vzVIyefKm/YTn73sWI/7ghIb+gBxYNt42kGO7zeOfy+3S2Xg3kHYLkBz1IrOmTyV2HpFVzbZ1HF8grsQ==",
++      "license": "MIT",
++      "dependencies": {
++        "async-mutex": "^0.3.2",
++        "camelcase": "^6.3.0",
++        "debug": "^4.3.4",
++        "find-cache-dir": "^3.3.2",
++        "follow-redirects": "^1.15.2",
++        "get-port": "^5.1.1",
++        "https-proxy-agent": "^5.0.1",
++        "md5-file": "^5.0.0",
++        "mongodb": "^4.16.0",
++        "new-find-package-json": "^2.0.0",
++        "semver": "^7.5.4",
++        "tar-stream": "^2.1.4",
++        "tslib": "^2.6.1",
++        "uuid": "^9.0.0",
++        "yauzl": "^2.10.0"
++      },
++      "engines": {
++        "node": ">=12.22.0"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/@types/whatwg-url": {
++      "version": "8.2.2",
++      "resolved": "https://registry.npmjs.org/@types/whatwg-url/-/whatwg-url-8.2.2.tgz",
++      "integrity": "sha512-FtQu10RWgn3D9U4aazdwIE2yzphmTJREDqNdODHrbrZmmMqI0vMheC/6NE/J1Yveaj8H+ela+YwWTjq5PGmuhA==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/node": "*",
++        "@types/webidl-conversions": "*"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/agent-base": {
++      "version": "6.0.2",
++      "resolved": "https://registry.npmjs.org/agent-base/-/agent-base-6.0.2.tgz",
++      "integrity": "sha512-RZNwNclF7+MS/8bDg70amg32dyeZGZxiDuQmZxKLAlQjr3jGyLx+4Kkk58UO7D2QdgFIQCovuSuZESne6RG6XQ==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "4"
++      },
++      "engines": {
++        "node": ">= 6.0.0"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/bson": {
++      "version": "4.7.2",
++      "resolved": "https://registry.npmjs.org/bson/-/bson-4.7.2.tgz",
++      "integrity": "sha512-Ry9wCtIZ5kGqkJoi6aD8KjxFZEx78guTQDnpXWiNthsxzrxAK/i8E6pCHAIZTbaEFWcOCvbecMukfK7XUvyLpQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "buffer": "^5.6.0"
++      },
++      "engines": {
++        "node": ">=6.9.0"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/buffer": {
++      "version": "5.7.1",
++      "resolved": "https://registry.npmjs.org/buffer/-/buffer-5.7.1.tgz",
++      "integrity": "sha512-EHcyIPBQ4BSGlvjB16k5KgAJ27CIsHY/2JBmCRReo48y9rQ3MaUzWX3KVlBa4U7MyX02HdVj0K7C3WaB3ju7FQ==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/feross"
++        },
++        {
++          "type": "patreon",
++          "url": "https://www.patreon.com/feross"
++        },
++        {
++          "type": "consulting",
++          "url": "https://feross.org/support"
++        }
++      ],
++      "license": "MIT",
++      "dependencies": {
++        "base64-js": "^1.3.1",
++        "ieee754": "^1.1.13"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/camelcase": {
++      "version": "6.3.0",
++      "resolved": "https://registry.npmjs.org/camelcase/-/camelcase-6.3.0.tgz",
++      "integrity": "sha512-Gmy6FhYlCY7uOElZUSbxo2UCDH8owEk996gkbrpsgGtrJLM3J7jGxl9Ic7Qwwj4ivOE5AWZWRMecDdF7hqGjFA==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=10"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/debug": {
++      "version": "4.4.3",
++      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
++      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
++      "license": "MIT",
++      "dependencies": {
++        "ms": "^2.1.3"
++      },
++      "engines": {
++        "node": ">=6.0"
++      },
++      "peerDependenciesMeta": {
++        "supports-color": {
++          "optional": true
++        }
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/https-proxy-agent": {
++      "version": "5.0.1",
++      "resolved": "https://registry.npmjs.org/https-proxy-agent/-/https-proxy-agent-5.0.1.tgz",
++      "integrity": "sha512-dFcAjpTQFgoLMzC2VwU+C/CbS7uRL0lWmxDITmqm7C+7F0Odmj6s9l6alZc6AELXhrnggM2CeWSXHGOdX2YtwA==",
++      "license": "MIT",
++      "dependencies": {
++        "agent-base": "6",
++        "debug": "4"
++      },
++      "engines": {
++        "node": ">= 6"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/mongodb": {
++      "version": "4.17.2",
++      "resolved": "https://registry.npmjs.org/mongodb/-/mongodb-4.17.2.tgz",
++      "integrity": "sha512-mLV7SEiov2LHleRJPMPrK2PMyhXFZt2UQLC4VD4pnth3jMjYKHhtqfwwkkvS/NXuo/Fp3vbhaNcXrIDaLRb9Tg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "bson": "^4.7.2",
++        "mongodb-connection-string-url": "^2.6.0",
++        "socks": "^2.7.1"
++      },
++      "engines": {
++        "node": ">=12.9.0"
++      },
++      "optionalDependencies": {
++        "@aws-sdk/credential-providers": "^3.186.0",
++        "@mongodb-js/saslprep": "^1.1.0"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/mongodb-connection-string-url": {
++      "version": "2.6.0",
++      "resolved": "https://registry.npmjs.org/mongodb-connection-string-url/-/mongodb-connection-string-url-2.6.0.tgz",
++      "integrity": "sha512-WvTZlI9ab0QYtTYnuMLgobULWhokRjtC7db9LtcVfJ+Hsnyr5eo6ZtNAt3Ly24XZScGMelOcGtm7lSn0332tPQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@types/whatwg-url": "^8.2.1",
++        "whatwg-url": "^11.0.0"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/ms": {
++      "version": "2.1.3",
++      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
++      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
++      "license": "MIT"
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/punycode": {
++      "version": "2.3.1",
++      "resolved": "https://registry.npmjs.org/punycode/-/punycode-2.3.1.tgz",
++      "integrity": "sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=6"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/semver": {
++      "version": "7.8.1",
++      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.1.tgz",
++      "integrity": "sha512-rkVq3IXh+4FDGch+KwzX3aV9W3kO54GyEgpvBzSyctDA6Xtd7RJQV1xmXbeQp5v7+VzLOfVqiutSE6GICgPFvg==",
++      "license": "ISC",
++      "bin": {
++        "semver": "bin/semver.js"
++      },
++      "engines": {
++        "node": ">=10"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/tr46": {
++      "version": "3.0.0",
++      "resolved": "https://registry.npmjs.org/tr46/-/tr46-3.0.0.tgz",
++      "integrity": "sha512-l7FvfAHlcmulp8kr+flpQZmVwtu7nfRV7NZujtN0OqES8EL4O4e0qqzL0DC5gAvx/ZC/9lk6rhcUwYvkBnBnYA==",
++      "license": "MIT",
++      "dependencies": {
++        "punycode": "^2.1.1"
++      },
++      "engines": {
++        "node": ">=12"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/uuid": {
++      "version": "9.0.1",
++      "resolved": "https://registry.npmjs.org/uuid/-/uuid-9.0.1.tgz",
++      "integrity": "sha512-b+1eJOlsR9K8HJpow9Ok3fiWOWSIcIzXodvv0rQjVoOVNpWMpxf1wZNpt4y9h10odCNrqnYp1OBzRktckBe3sA==",
++      "deprecated": "uuid@10 and below is no longer supported.  For ESM codebases, update to uuid@latest.  For CommonJS codebases, use uuid@11 (but be aware this version will likely be deprecated in 2028).",
++      "funding": [
++        "https://github.com/sponsors/broofa",
++        "https://github.com/sponsors/ctavan"
++      ],
++      "license": "MIT",
++      "bin": {
++        "uuid": "dist/bin/uuid"
++      }
++    },
++    "node_modules/mongodb-memory-server-core/node_modules/whatwg-url": {
++      "version": "11.0.0",
++      "resolved": "https://registry.npmjs.org/whatwg-url/-/whatwg-url-11.0.0.tgz",
++      "integrity": "sha512-RKT8HExMpoYx4igMiVMY83lN6UeITKJlBQ+vR/8ZJ8OCdSiN3RwCq+9gH0+Xzj0+5IrM6i4j/6LuvzbZIQgEcQ==",
++      "license": "MIT",
++      "dependencies": {
++        "tr46": "^3.0.0",
++        "webidl-conversions": "^7.0.0"
++      },
++      "engines": {
++        "node": ">=12"
++      }
++    },
+     "node_modules/mongoose": {
+       "version": "8.23.0",
+       "resolved": "https://registry.npmjs.org/mongoose/-/mongoose-8.23.0.tgz",
+@@ -6054,6 +7035,41 @@
+         "node": ">= 0.6"
+       }
+     },
++    "node_modules/new-find-package-json": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/new-find-package-json/-/new-find-package-json-2.0.0.tgz",
++      "integrity": "sha512-lDcBsjBSMlj3LXH2v/FW3txlh2pYTjmbOXPYJD93HI5EwuLzI11tdHSIpUMmfq/IOsldj4Ps8M8flhm+pCK4Ew==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "^4.3.4"
++      },
++      "engines": {
++        "node": ">=12.22.0"
++      }
++    },
++    "node_modules/new-find-package-json/node_modules/debug": {
++      "version": "4.4.3",
++      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
++      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
++      "license": "MIT",
++      "dependencies": {
++        "ms": "^2.1.3"
++      },
++      "engines": {
++        "node": ">=6.0"
++      },
++      "peerDependenciesMeta": {
++        "supports-color": {
++          "optional": true
++        }
++      }
++    },
++    "node_modules/new-find-package-json/node_modules/ms": {
++      "version": "2.1.3",
++      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
++      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
++      "license": "MIT"
++    },
+     "node_modules/node-cache": {
+       "version": "5.1.2",
+       "resolved": "https://registry.npmjs.org/node-cache/-/node-cache-5.1.2.tgz",
+@@ -6296,7 +7312,6 @@
+       "version": "1.4.0",
+       "resolved": "https://registry.npmjs.org/once/-/once-1.4.0.tgz",
+       "integrity": "sha512-lNaJgI+2Q5URQBkccEKHTQOPaXdUxnZZElQTZY0MFUAuaEqe1E+Nyvgdz/aIyNi6Z9MzO5dv1H8n58/GELp3+w==",
+-      "dev": true,
+       "license": "ISC",
+       "dependencies": {
+         "wrappy": "1"
+@@ -6347,7 +7362,6 @@
+       "version": "4.1.0",
+       "resolved": "https://registry.npmjs.org/p-locate/-/p-locate-4.1.0.tgz",
+       "integrity": "sha512-R79ZZ/0wAxKGu3oYMlz8jy/kbhsNrS7SKZ7PxEHBgJ5+F2mtFW2fK2cOtBh1cHYkQsbzFV7I+EoRKe6Yt0oK7A==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "p-limit": "^2.2.0"
+@@ -6360,7 +7374,6 @@
+       "version": "2.3.0",
+       "resolved": "https://registry.npmjs.org/p-limit/-/p-limit-2.3.0.tgz",
+       "integrity": "sha512-//88mFWSJx8lxCzwdAABTJL2MyWB12+eIY7MDL2SqLmAkeKU9qxRvWuSyTjm3FUmpBEMuFfckAIqEaVGUDxb6w==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "p-try": "^2.0.0"
+@@ -6376,7 +7389,6 @@
+       "version": "2.2.0",
+       "resolved": "https://registry.npmjs.org/p-try/-/p-try-2.2.0.tgz",
+       "integrity": "sha512-R4nPAVTAU0B9D35/Gk3uJf/7XYbQcyohSKdvAxIRSNghFl4e71hVoGnBNQz9cWaXxO2I10KTC+3jMdvvoKw6dQ==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=6"
+@@ -6426,12 +7438,26 @@
+       "version": "4.0.0",
+       "resolved": "https://registry.npmjs.org/path-exists/-/path-exists-4.0.0.tgz",
+       "integrity": "sha512-ak9Qy5Q7jYb2Wwcey5Fpvg2KoAc/ZIhLSLOSBmRmygPsGwkVVt0fZa0qrtMz+m6tJTAHfZQ8FnmB4MG4LWy7/w==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=8"
+       }
+     },
++    "node_modules/path-expression-matcher": {
++      "version": "1.5.0",
++      "resolved": "https://registry.npmjs.org/path-expression-matcher/-/path-expression-matcher-1.5.0.tgz",
++      "integrity": "sha512-cbrerZV+6rvdQrrD+iGMcZFEiiSrbv9Tfdkvnusy6y0x0GKBXREFg/Y65GhIfm0tnLntThhzCnfKwp1WRjeCyQ==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/NaturalIntelligence"
++        }
++      ],
++      "license": "MIT",
++      "engines": {
++        "node": ">=14.0.0"
++      }
++    },
+     "node_modules/path-is-absolute": {
+       "version": "1.0.1",
+       "resolved": "https://registry.npmjs.org/path-is-absolute/-/path-is-absolute-1.0.1.tgz",
+@@ -6464,6 +7490,12 @@
+       "integrity": "sha512-RA1GjUVMnvYFxuqovrEqZoxxW5NUZqbwKtYz/Tt7nXerk0LbLblQmrsgdeOxV5SFHf0UDggjS/bSeOZwt1pmEQ==",
+       "license": "MIT"
+     },
++    "node_modules/pend": {
++      "version": "1.2.0",
++      "resolved": "https://registry.npmjs.org/pend/-/pend-1.2.0.tgz",
++      "integrity": "sha512-F3asv42UuXchdzt+xXqfW1OGlVBe+mxa2mqI0pg5yAHZPvFmY3Y6drSf/GQ1A86WgWEN9Kzh/WrgKa6iGcHXLg==",
++      "license": "MIT"
++    },
+     "node_modules/picocolors": {
+       "version": "1.1.1",
+       "resolved": "https://registry.npmjs.org/picocolors/-/picocolors-1.1.1.tgz",
+@@ -6498,7 +7530,6 @@
+       "version": "4.2.0",
+       "resolved": "https://registry.npmjs.org/pkg-dir/-/pkg-dir-4.2.0.tgz",
+       "integrity": "sha512-HRDzbaKjC+AOWVXxAU/x54COGeIv9eb+6CkDSQoNTt4XyWoIJvuPsXizxu/Fr23EiekbtZwmh1IcIG/l/a10GQ==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "find-up": "^4.0.0"
+@@ -6934,7 +7965,6 @@
+       "version": "6.3.1",
+       "resolved": "https://registry.npmjs.org/semver/-/semver-6.3.1.tgz",
+       "integrity": "sha512-BR7VvDCVHO+q2xBEWskxS6DJE1qRnb7DxzUrogb71CWoSficBxYsiAGd+Kl0mmq/MprG9yArRkyrQxTO6XjMzA==",
+-      "dev": true,
+       "license": "ISC",
+       "bin": {
+         "semver": "bin/semver.js"
+@@ -7229,6 +8259,30 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/smart-buffer": {
++      "version": "4.2.0",
++      "resolved": "https://registry.npmjs.org/smart-buffer/-/smart-buffer-4.2.0.tgz",
++      "integrity": "sha512-94hK0Hh8rPqQl2xXc3HsaBoOXKV20MToPkcXvwbISWLEs+64sBq5kFgn2kJDHb1Pry9yrP0dxrCI9RRci7RXKg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 6.0.0",
++        "npm": ">= 3.0.0"
++      }
++    },
++    "node_modules/socks": {
++      "version": "2.8.9",
++      "resolved": "https://registry.npmjs.org/socks/-/socks-2.8.9.tgz",
++      "integrity": "sha512-LJhUYUvItdQ0LkJTmPeaEObWXAqFyfmP85x0tch/ez9cahmhlBBLbIqDFnvBnUJGagb0JbIQrkBs1wJ+yRYpEw==",
++      "license": "MIT",
++      "dependencies": {
++        "ip-address": "^10.1.1",
++        "smart-buffer": "^4.2.0"
++      },
++      "engines": {
++        "node": ">= 10.0.0",
++        "npm": ">= 3.0.0"
++      }
++    },
+     "node_modules/source-map": {
+       "version": "0.6.1",
+       "resolved": "https://registry.npmjs.org/source-map/-/source-map-0.6.1.tgz",
+@@ -7408,9 +8462,9 @@
+       }
+     },
+     "node_modules/strnum": {
+-      "version": "2.1.2",
+-      "resolved": "https://registry.npmjs.org/strnum/-/strnum-2.1.2.tgz",
+-      "integrity": "sha512-l63NF9y/cLROq/yqKXSLtcMeeyOfnSQlfMSlzFt/K73oIaD8DGaQWd7Z34X9GPiKqP5rbSh84Hl4bOlLcjiSrQ==",
++      "version": "2.3.0",
++      "resolved": "https://registry.npmjs.org/strnum/-/strnum-2.3.0.tgz",
++      "integrity": "sha512-ums3KNd42PGyx5xaoVTO1mjU1bH3NpY4vsrVlnv9PNGqQj8wd7rJ6nEypLrJ7z5vxK5RP0yMLo6J/Gsm62DI5Q==",
+       "funding": [
+         {
+           "type": "github",
+@@ -7549,6 +8603,36 @@
+         "url": "https://github.com/sponsors/ljharb"
+       }
+     },
++    "node_modules/tar-stream": {
++      "version": "2.2.0",
++      "resolved": "https://registry.npmjs.org/tar-stream/-/tar-stream-2.2.0.tgz",
++      "integrity": "sha512-ujeqbceABgwMZxEJnk2HDY2DlnUZ+9oEcb1KzTVfYHio0UE6dG71n60d8D2I4qNvleWrrXpmjpt7vZeF1LnMZQ==",
++      "license": "MIT",
++      "dependencies": {
++        "bl": "^4.0.3",
++        "end-of-stream": "^1.4.1",
++        "fs-constants": "^1.0.0",
++        "inherits": "^2.0.3",
++        "readable-stream": "^3.1.1"
++      },
++      "engines": {
++        "node": ">=6"
++      }
++    },
++    "node_modules/tar-stream/node_modules/readable-stream": {
++      "version": "3.6.2",
++      "resolved": "https://registry.npmjs.org/readable-stream/-/readable-stream-3.6.2.tgz",
++      "integrity": "sha512-9u/sniCrY3D5WdsERHzHE4G2YCXqoG5FTHUiCC4SIbr6XcLZBY05ya9EKjYek9O5xOAwjGq+1JdGBAS7Q9ScoA==",
++      "license": "MIT",
++      "dependencies": {
++        "inherits": "^2.0.3",
++        "string_decoder": "^1.1.1",
++        "util-deprecate": "^1.0.1"
++      },
++      "engines": {
++        "node": ">= 6"
++      }
++    },
+     "node_modules/test-exclude": {
+       "version": "6.0.0",
+       "resolved": "https://registry.npmjs.org/test-exclude/-/test-exclude-6.0.0.tgz",
+@@ -7724,7 +8808,6 @@
+       "version": "7.16.0",
+       "resolved": "https://registry.npmjs.org/undici-types/-/undici-types-7.16.0.tgz",
+       "integrity": "sha512-Zz+aZWSj8LE6zoxD+xrjh4VfkIG8Ya6LvYkZqtUQGJPZjYl53ypCaUwWqo7eI0x66KBGeRo+mlBEkMSeSZ38Nw==",
+-      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/unicorn-magic": {
+@@ -8031,7 +9114,6 @@
+       "version": "1.0.2",
+       "resolved": "https://registry.npmjs.org/wrappy/-/wrappy-1.0.2.tgz",
+       "integrity": "sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==",
+-      "dev": true,
+       "license": "ISC"
+     },
+     "node_modules/write-file-atomic": {
+@@ -8069,6 +9151,21 @@
+         "node": ">=0.8"
+       }
+     },
++    "node_modules/xml-naming": {
++      "version": "0.1.0",
++      "resolved": "https://registry.npmjs.org/xml-naming/-/xml-naming-0.1.0.tgz",
++      "integrity": "sha512-k8KO9hrMyNk6tUWqUfkTEZbezRRpONVOzUTnc97VnCvyj6Tf9lyUR9EDAIeiVLv56jsMcoXEwjW8Kv5yPY52lw==",
++      "funding": [
++        {
++          "type": "github",
++          "url": "https://github.com/sponsors/NaturalIntelligence"
++        }
++      ],
++      "license": "MIT",
++      "engines": {
++        "node": ">=16.0.0"
++      }
++    },
+     "node_modules/xml2js": {
+       "version": "0.6.2",
+       "resolved": "https://registry.npmjs.org/xml2js/-/xml2js-0.6.2.tgz",
+@@ -8162,6 +9259,16 @@
+         "node": ">=12"
+       }
+     },
++    "node_modules/yauzl": {
++      "version": "2.10.0",
++      "resolved": "https://registry.npmjs.org/yauzl/-/yauzl-2.10.0.tgz",
++      "integrity": "sha512-p4a9I6X6nu6IhoGmBqAcbJy1mlC4j27vEPZX9F4L4/vZT3Lyq1VkFHw/V/PUcB9Buo+DG3iHkT0x3Qya58zc3g==",
++      "license": "MIT",
++      "dependencies": {
++        "buffer-crc32": "~0.2.3",
++        "fd-slicer": "~1.1.0"
++      }
++    },
+     "node_modules/yocto-queue": {
+       "version": "0.1.0",
+       "resolved": "https://registry.npmjs.org/yocto-queue/-/yocto-queue-0.1.0.tgz",
+diff --git a/package.json b/package.json
+index 639a425..7bcdac3 100644
+--- a/package.json
++++ b/package.json
+@@ -4,8 +4,12 @@
+   "description": "Backend API for MoHUA Well Documentation Internship System",
+   "main": "server.js",
+   "scripts": {
+-    "start": "node server.js",
+-    "dev": "nodemon server.js",
++    "start": "node scripts/startProject.js",
++    "start:api": "node server.js",
++    "start:project": "node scripts/startProject.js",
++    "dev": "node scripts/startProject.js",
++    "dev:api": "nodemon server.js",
++    "dev:web": "npm --prefix web-app run dev -- --host 0.0.0.0 --port 3000 --strictPort",
+     "test": "jest",
+     "test:watch": "jest --watch",
+     "test:ollama": "node scripts/testOllamaVerification.js",
+@@ -55,6 +59,7 @@
+     "sharp": "^0.33.1",
+     "validator": "^13.11.0",
+     "winston": "^3.19.0",
++    "mongodb-memory-server": "^8.12.0",
+     "xlsx": "^0.18.5",
+     "xss": "^1.0.14"
+   },
+diff --git a/routes/admin.js b/routes/admin.js
+index b189e10..2cc63f6 100644
+--- a/routes/admin.js
++++ b/routes/admin.js
+@@ -101,6 +101,20 @@ router.post('/assignments/students/matched-mentors', adminController.getMatchedM
+  */
+ router.post('/assignments/student/:studentId/assign', adminController.assignStudentToMentor.bind(adminController));
+ 
++/**
++ * @route   DELETE /api/admin/assignments/student/:studentId/unassign
++ * @desc    Remove the current mentor assignment from a student
++ * @access  Admin/Superadmin
++ */
++router.delete('/assignments/student/:studentId/unassign', adminController.unassignStudent.bind(adminController));
++
++/**
++ * @route   DELETE /api/admin/assignments/mentor/:mentorId/student/:studentId
++ * @desc    Remove a student from a mentor without deleting the student account
++ * @access  Admin/Superadmin
++ */
++router.delete('/assignments/mentor/:mentorId/student/:studentId', adminController.unassignStudentFromMentor.bind(adminController));
++
+ /**
+  * @route   POST /api/admin/assignments/students/assign-bulk
+  * @desc    Manually assign or reassign selected students to mentors
+@@ -136,6 +150,7 @@ router.get('/audit-logs', adminController.getAuditLogs);
+  */
+ router.get('/mentors', async (req, res) => {
+   try {
++    res.set('Cache-Control', 'no-store');
+     const User = require('../models/User');
+     const mentors = await User.find({ role: 'mentor' })
+       .select('-password')
+@@ -158,6 +173,7 @@ router.get('/mentors', async (req, res) => {
+  */
+ router.get('/students', async (req, res) => {
+   try {
++    res.set('Cache-Control', 'no-store');
+     const User = require('../models/User');
+     const students = await User.find({ role: 'student' })
+       .select('-password')
+@@ -173,6 +189,32 @@ router.get('/students', async (req, res) => {
+   }
+ });
+ 
++/**
++ * @route   GET /api/admin/pinwell-students
++ * @desc    Get National Internship Portal students with active PinWell status
++ * @access  Admin/Superadmin
++ */
++router.get('/pinwell-students', async (req, res) => {
++  try {
++    res.set('Cache-Control', 'no-store');
++    const { getPinwellStudents } = require('../services/pinwellStudentService');
++    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
++    const result = await getPinwellStudents({ forceRefresh });
++
++    return res.json({
++      success: true,
++      data: result,
++    });
++  } catch (err) {
++    console.error('Get PinWell students error:', err);
++    return res.status(502).json({
++      success: false,
++      message: 'Unable to fetch PinWell student details',
++      error: err.message,
++    });
++  }
++});
++
+ /**
+  * @route   PUT /api/admin/students/:id
+  * @desc    Update student details
+@@ -181,7 +223,7 @@ router.get('/students', async (req, res) => {
+ router.put('/students/:id', async (req, res) => {
+   try {
+     const { id } = req.params;
+-    const { name, email, phone, institutionId, institutionName, isActive } = req.body;
++    const { name, email, phone, institutionId, institutionName, isActive, city, state } = req.body;
+     const User = require('../models/User');
+ 
+     const student = await User.findOne({ _id: id, role: 'student' });
+@@ -189,19 +231,43 @@ router.put('/students/:id', async (req, res) => {
+       return res.status(404).json({ success: false, message: 'Student not found' });
+     }
+ 
++    const nextCity = city !== undefined ? String(city || '').trim() : undefined;
++    const nextState = state !== undefined ? String(state || '').trim().toUpperCase() : undefined;
++
++    if (nextCity !== undefined && nextCity.length > 100) {
++      return res.status(400).json({ success: false, message: 'City cannot exceed 100 characters' });
++    }
++
++    if (nextState !== undefined && nextState.length > 100) {
++      return res.status(400).json({ success: false, message: 'State cannot exceed 100 characters' });
++    }
++
+     if (name) student.name = name;
+     if (email) student.email = email;
+     if (phone !== undefined) student.phone = phone;
+     if (institutionId !== undefined) student.institutionId = institutionId;
+     if (institutionName !== undefined) student.institutionName = institutionName;
++    if (nextCity !== undefined) {
++      student.city = nextCity;
++      student.aicteProfile = student.aicteProfile || {};
++      student.aicteProfile.student_city = nextCity;
++    }
++    if (nextState !== undefined) {
++      student.state = nextState;
++      student.aicteProfile = student.aicteProfile || {};
++      student.aicteProfile.student_state = nextState;
++    }
+     if (isActive !== undefined) student.isActive = isActive;
+ 
+     await student.save();
+ 
++    const updatedStudent = student.toObject();
++    delete updatedStudent.password;
++
+     return res.json({
+       success: true,
+       message: 'Student updated successfully',
+-      data: { student: { _id: student._id, name: student.name, email: student.email } }
++      data: { student: updatedStudent }
+     });
+   } catch (err) {
+     console.error('Update student error:', err);
+@@ -209,6 +275,146 @@ router.put('/students/:id', async (req, res) => {
+   }
+ });
+ 
++/**
++ * @route   PUT /api/admin/students/:id/disable
++ * @desc    Disable student account and remove active mentor assignment
++ * @access  Admin/Superadmin
++ */
++const disableStudentHandler = async (req, res) => {
++  try {
++    const { id } = req.params;
++    const { reason = '' } = req.body || {};
++    const User = require('../models/User');
++    const AuditLog = require('../models/AuditLog');
++
++    const student = await User.findOne({ _id: id, role: 'student' });
++    if (!student) {
++      return res.status(404).json({ success: false, message: 'Student not found' });
++    }
++
++    const previousMentorId = student.mentorId || student.deletionInfo?.previousMentorId || null;
++
++    if (student.mentorId) {
++      await User.findByIdAndUpdate(student.mentorId, {
++        $pull: { assignedStudents: student._id }
++      });
++    }
++
++    student.isActive = false;
++    student.mentorId = null;
++    student.assignmentStatus = 'unassigned';
++    student.deletionInfo = {
++      isDeleted: true,
++      deletedAt: new Date(),
++      deletedBy: req.user?._id || null,
++      deleteReason: String(reason || '').trim(),
++      previousMentorId
++    };
++
++    await student.save();
++
++    AuditLog.createLog({
++      userId: req.user?._id,
++      action: 'student_disabled',
++      resource: 'user',
++      resourceId: student._id,
++      metadata: {
++        deletedEmail: student.email,
++        deletedName: student.name,
++        previousMentorId: previousMentorId ? String(previousMentorId) : null,
++        reason: student.deletionInfo.deleteReason
++      }
++    }).catch((error) => console.error('Student delete audit log failed:', error.message));
++
++    return res.json({
++      success: true,
++      message: 'Student disabled successfully',
++      data: { student }
++    });
++  } catch (err) {
++    console.error('Disable student error:', err);
++    return res.status(500).json({ success: false, message: err.message });
++  }
++};
++
++router.put('/students/:id/disable', disableStudentHandler);
++
++/**
++ * @route   PUT /api/admin/students/:id/enable
++ * @desc    Enable student account and restore previous mentor assignment when possible
++ * @access  Admin/Superadmin
++ */
++const enableStudentHandler = async (req, res) => {
++  try {
++    const { id } = req.params;
++    const User = require('../models/User');
++    const AuditLog = require('../models/AuditLog');
++    const { BUSINESS_RULES } = require('../utils/constants');
++
++    const student = await User.findOne({ _id: id, role: 'student' });
++    if (!student) {
++      return res.status(404).json({ success: false, message: 'Student not found' });
++    }
++
++    const previousMentorId = student.deletionInfo?.previousMentorId || null;
++    let restoredMentor = false;
++
++    student.isActive = true;
++    student.deletionInfo = {
++      isDeleted: false,
++      deletedAt: null,
++      deletedBy: null,
++      deleteReason: '',
++      previousMentorId: null
++    };
++
++    if (previousMentorId) {
++      const mentor = await User.findOne({ _id: previousMentorId, role: 'mentor', isActive: true });
++      const assignedCount = Array.isArray(mentor?.assignedStudents) ? mentor.assignedStudents.length : 0;
++
++      if (mentor && assignedCount < BUSINESS_RULES.MAX_STUDENTS_PER_MENTOR) {
++        student.mentorId = mentor._id;
++        student.assignmentStatus = 'assigned';
++        await User.findByIdAndUpdate(mentor._id, {
++          $addToSet: { assignedStudents: student._id }
++        });
++        restoredMentor = true;
++      }
++    }
++
++    if (!restoredMentor) {
++      student.assignmentStatus = 'unassigned';
++    }
++
++    await student.save();
++
++    AuditLog.createLog({
++      userId: req.user?._id,
++      action: 'student_enabled',
++      resource: 'user',
++      resourceId: student._id,
++      metadata: {
++        email: student.email,
++        name: student.name,
++        restoredMentor
++      }
++    }).catch((error) => console.error('Student undo audit log failed:', error.message));
++
++    return res.json({
++      success: true,
++      message: restoredMentor
++        ? 'Student enabled successfully with previous mentor assignment'
++        : 'Student enabled successfully',
++      data: { student, restoredMentor }
++    });
++  } catch (err) {
++    console.error('Enable student error:', err);
++    return res.status(500).json({ success: false, message: err.message });
++  }
++};
++
++router.put('/students/:id/enable', enableStudentHandler);
++
+ /**
+  * @route   GET /api/admin/mentor/:id/students
+  * @desc    Get students assigned to a specific mentor
+@@ -223,6 +429,27 @@ router.get('/mentor/:id/students', adminController.getMentorStudents.bind(adminC
+  */
+ router.get('/wells/export', adminController.exportWellsExcel.bind(adminController));
+ 
++/**
++ * @route   GET /api/admin/final-report
++ * @desc    Get final state-wise report with district/pincode breakdown
++ * @access  Admin/Superadmin
++ */
++router.get('/final-report', adminController.getFinalReport.bind(adminController));
++
++/**
++ * @route   GET /api/admin/final-report/export
++ * @desc    Export complete multi-sheet final report workbook
++ * @access  Admin/Superadmin
++ */
++router.get('/final-report/export', adminController.exportFinalReportExcel.bind(adminController));
++
++/**
++ * @route   GET /api/admin/final-report/mentor-details
++ * @desc    Get mentor details for final report district/pincode row
++ * @access  Admin/Superadmin
++ */
++router.get('/final-report/mentor-details', adminController.getFinalReportMentorDetails.bind(adminController));
++
+ /**
+  * @route   PUT /api/admin/wells/:id/status
+  * @desc    Admin approve or reject a well
+diff --git a/routes/dashboard.js b/routes/dashboard.js
+index 34291e8..6644a96 100644
+--- a/routes/dashboard.js
++++ b/routes/dashboard.js
+@@ -20,7 +20,7 @@ const dashboardSchemas = {
+     format: Joi.string().valid('json', 'csv').default('json'),
+     state: Joi.string().max(100),
+     district: Joi.string().max(100),
+-    wellType: Joi.string().valid('bore', 'dug', 'tube', 'artesian'),
++    wellType: Joi.string().valid('stepwell', 'dug', 'ring-well', 'open-well', 'artesian'),
+     status: Joi.string().valid('pending', 'approved', 'rejected'),
+     role: Joi.string().valid('student', 'mentor', 'admin', 'superadmin'),
+     institutionId: Joi.string().pattern(/^[0-9a-fA-F]{24}$/),
+diff --git a/routes/profile.js b/routes/profile.js
+new file mode 100644
+index 0000000..ad51a51
+--- /dev/null
++++ b/routes/profile.js
+@@ -0,0 +1,14 @@
++const express = require('express');
++const { auth } = require('../middleware/auth');
++const profileController = require('../controllers/profileController');
++
++const router = express.Router();
++
++/**
++ * @route   PATCH /api/v1/profile/location
++ * @desc    Update logged-in student/mentor city and state only
++ * @access  Private
++ */
++router.patch('/location', auth, profileController.updateLocation);
++
++module.exports = router;
+diff --git a/routes/wells.js b/routes/wells.js
+index 469d988..b32e144 100644
+--- a/routes/wells.js
++++ b/routes/wells.js
+@@ -30,7 +30,7 @@ const wellSchemas = {
+     operationalStatus: Joi.string().valid('functional', 'non-functional', 'partially-functional'),
+     depth: Joi.number().positive().max(1000),
+     waterLevel: Joi.number().positive().max(1000),
+-    wellType: Joi.string().valid('stepwell', 'bore', 'dug', 'tube', 'artesian'),
++    wellType: Joi.string().valid('stepwell', 'dug', 'ring-well', 'open-well', 'artesian'),
+     primaryUsage: Joi.string().valid('domestic', 'irrigation', 'industrial', 'commercial'),
+     ownership: Joi.string().valid('private', 'community', 'government'),
+     lastMaintenance: Joi.date().max('now'),
+diff --git a/scripts/freePort.js b/scripts/freePort.js
+new file mode 100644
+index 0000000..aaeccce
+--- /dev/null
++++ b/scripts/freePort.js
+@@ -0,0 +1,45 @@
++const { execFileSync } = require('child_process');
++require('dotenv').config({ override: true });
++
++const port = Number(process.argv[2] || process.env.PORT || 5001);
++
++if (!Number.isInteger(port) || port <= 0) {
++  console.error(`Invalid port: ${process.argv[2] || process.env.PORT}`);
++  process.exit(1);
++}
++
++const run = (command, args) => {
++  try {
++    return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
++  } catch (error) {
++    return '';
++  }
++};
++
++if (process.platform === 'win32') {
++  const script = [
++    `$connections = Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue`,
++    '$processIds = $connections | Select-Object -ExpandProperty OwningProcess -Unique',
++    'foreach ($processId in $processIds) {',
++    '  if ($processId -and $processId -ne 0) {',
++    '    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue',
++    '    Write-Output "Freed port by stopping process $processId"',
++    '  }',
++    '}',
++  ].join('; ');
++
++  const output = run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script]);
++  if (output.trim()) {
++    console.log(output.trim());
++  }
++} else {
++  const pids = run('sh', ['-c', `lsof -ti tcp:${port} 2>/dev/null || true`])
++    .split(/\s+/)
++    .map((pid) => pid.trim())
++    .filter(Boolean);
++
++  for (const pid of pids) {
++    run('kill', ['-9', pid]);
++    console.log(`Freed port by stopping process ${pid}`);
++  }
++}
+diff --git a/scripts/startProject.js b/scripts/startProject.js
+new file mode 100644
+index 0000000..4c42ade
+--- /dev/null
++++ b/scripts/startProject.js
+@@ -0,0 +1,126 @@
++const { spawn, spawnSync } = require('child_process');
++const path = require('path');
++const net = require('net');
++
++const rootDir = path.resolve(__dirname, '..');
++const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
++
++const run = (command, args, options = {}) => {
++  const result = spawnSync(command, args, {
++    cwd: rootDir,
++    stdio: 'inherit',
++    shell: false,
++    ...options,
++  });
++
++  if (result.error) {
++    console.error(result.error.message);
++    process.exit(1);
++  }
++
++  if (result.status !== 0) {
++    process.exit(result.status || 1);
++  }
++};
++
++const freePort = (port) => {
++  run(process.execPath, [path.join(rootDir, 'scripts', 'freePort.js'), String(port)]);
++};
++
++const waitForPort = (port, host = '127.0.0.1', timeoutMs = 30000) => new Promise((resolve, reject) => {
++  const startedAt = Date.now();
++
++  const check = () => {
++    const socket = net.createConnection({ port, host });
++
++    socket.on('connect', () => {
++      socket.end();
++      resolve();
++    });
++
++    socket.on('error', () => {
++      socket.destroy();
++      if (Date.now() - startedAt > timeoutMs) {
++        reject(new Error(`Timed out waiting for ${host}:${port}`));
++        return;
++      }
++
++      setTimeout(check, 500);
++    });
++  };
++
++  check();
++});
++
++console.log('Preparing local dev servers...');
++freePort(3000);
++freePort(5001);
++
++const children = [];
++
++const start = (name, command, args, cwd = rootDir) => {
++  const spawnCommand = process.platform === 'win32' ? 'cmd.exe' : command;
++  const spawnArgs = process.platform === 'win32'
++    ? ['/d', '/s', '/c', [command, ...args].join(' ')]
++    : args;
++
++  const child = spawn(spawnCommand, spawnArgs, {
++    cwd,
++    stdio: 'inherit',
++    shell: false,
++    env: {
++      ...process.env,
++      NODE_ENV: 'development',
++    },
++  });
++
++  child.on('exit', (code, signal) => {
++    if (shuttingDown) return;
++    console.log(`${name} stopped${signal ? ` by ${signal}` : code === null ? '' : ` with code ${code}`}.`);
++    shutdown(code || 1);
++  });
++
++  child.on('error', (error) => {
++    console.error(`${name} failed to start: ${error.message}`);
++    shutdown(1);
++  });
++
++  children.push(child);
++};
++
++let shuttingDown = false;
++
++const shutdown = (code = 0) => {
++  if (shuttingDown) return;
++  shuttingDown = true;
++
++  for (const child of children) {
++    if (!child.killed) {
++      child.kill('SIGINT');
++    }
++  }
++
++  setTimeout(() => process.exit(code), 300);
++};
++
++process.on('SIGINT', () => shutdown(0));
++process.on('SIGTERM', () => shutdown(0));
++
++const main = async () => {
++  console.log('Starting backend on http://localhost:5001');
++  start('Backend', npmCmd, ['run', 'dev:api']);
++
++  console.log('Waiting for backend to be ready...');
++  await waitForPort(5001);
++
++  console.log('Starting web app on http://localhost:3000');
++  start('Web app', npmCmd, ['run', 'dev:web']);
++
++  console.log('');
++  console.log('Open this URL: http://localhost:3000/well-management/web/');
++};
++
++main().catch((error) => {
++  console.error(error.message);
++  shutdown(1);
++});
+diff --git a/server.js b/server.js
+index 01f62e4..328b60d 100644
+--- a/server.js
++++ b/server.js
+@@ -195,6 +195,7 @@ app.get('/api/cors-test', (req, res) => {
+ 
+ // API Routes
+ const authRoutes = require('./routes/auth');
++const profileRoutes = require('./routes/profile');
+ const wellRoutes = require('./routes/wells');
+ const mediaRoutes = require('./routes/media');
+ const honorariumRoutes = require('./routes/honorarium');
+@@ -209,6 +210,7 @@ const publicRoutes = require('./routes/public');
+ 
+ app.use('/health', healthRoutes);
+ app.use('/api/auth', authRoutes);
++app.use('/api/v1/profile', profileRoutes);
+ app.use('/api/wells', wellRoutes);
+ app.use('/api/media', mediaRoutes);   // auth is inside route, CSRF skipped (JWT cookie already prevents CSRF)
+ app.use('/api/honorarium', honorariumRoutes);
+diff --git a/services/approvalWorkflowService.js b/services/approvalWorkflowService.js
+index 0865d69..271a865 100644
+--- a/services/approvalWorkflowService.js
++++ b/services/approvalWorkflowService.js
+@@ -6,6 +6,13 @@ const { cache } = require('../utils/cache');
+ const { APPROVAL_STATUS, USER_ROLES, MESSAGES, BUSINESS_RULES } = require('../utils/constants');
+ 
+ class ApprovalWorkflowService {
++  mentorCanReviewWell(well, mentorId) {
++    const id = String(mentorId);
++    const wellMentorId = well.mentorId ? String(well.mentorId._id || well.mentorId) : '';
++    const studentMentorId = well.studentId?.mentorId ? String(well.studentId.mentorId) : '';
++    return wellMentorId === id || studentMentorId === id;
++  }
++
+   /**
+    * Approve a well submission
+    * @param {String} wellId - Well ID
+@@ -31,7 +38,7 @@ class ApprovalWorkflowService {
+       
+       // Get well and validate access
+       const well = await Well.findById(wellId)
+-        .populate('studentId', 'name email institutionId')
++        .populate('studentId', 'name email institutionId mentorId')
+         .populate('mentorId', 'name email');
+ 
+       if (!well) {
+@@ -39,16 +46,18 @@ class ApprovalWorkflowService {
+       }
+       
+       console.log('🔍 approvalWorkflowService.approveWell - Well found');
+-      console.log('🔍 approvalWorkflowService.approveWell - Well.mentorId:', well.mentorId._id.toString());
+-      console.log('🔍 approvalWorkflowService.approveWell - Comparing:', well.mentorId._id.toString(), '===', approverId.toString());
++      const currentWellMentorId = well.mentorId ? well.mentorId._id.toString() : 'not assigned';
++      console.log('🔍 approvalWorkflowService.approveWell - Well.mentorId:', currentWellMentorId);
++      console.log('🔍 approvalWorkflowService.approveWell - Comparing:', currentWellMentorId, '===', approverId.toString());
+ 
+       // Verify access: Mentors can only approve their assigned wells, Admins/Superadmins can approve any well
+       const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPERADMIN].includes(approverRole);
+       const isMentor = approverRole === USER_ROLES.MENTOR;
+       
+-      if (isMentor && well.mentorId._id.toString() !== approverId.toString()) {
++      if (isMentor && !this.mentorCanReviewWell(well, approverId)) {
+         console.error('❌ Mentor ID mismatch!');
+-        console.error('❌ Well mentorId:', well.mentorId._id.toString());
++        console.error('❌ Well mentorId:', currentWellMentorId);
++        console.error('❌ Student mentorId:', well.studentId?.mentorId ? well.studentId.mentorId.toString() : 'not assigned');
+         console.error('❌ Current mentorId:', approverId.toString());
+         throw new Error(MESSAGES.ERROR.FORBIDDEN);
+       }
+@@ -76,6 +85,7 @@ class ApprovalWorkflowService {
+         wellId,
+         {
+           mentorApprovalStatus: APPROVAL_STATUS.APPROVED,
++          ...(isMentor ? { mentorId: approverId } : {}),
+           mentorRemarks: remarks,
+           approvalDate,
+           approvedBy: approverId
+@@ -106,7 +116,9 @@ class ApprovalWorkflowService {
+       // Invalidate dashboard caches so earnings reflect immediately
+       try {
+         cache.invalidateDashboard(well.studentId._id.toString(), USER_ROLES.STUDENT);
+-        cache.invalidateDashboard(mentorId.toString(), USER_ROLES.MENTOR);
++        if (isMentor) {
++          cache.invalidateDashboard(approverId.toString(), USER_ROLES.MENTOR);
++        }
+       } catch (_) {}
+ 
+       return {
+@@ -150,7 +162,7 @@ class ApprovalWorkflowService {
+ 
+       // Get well and validate access
+       const well = await Well.findById(wellId)
+-        .populate('studentId', 'name email institutionId')
++        .populate('studentId', 'name email institutionId mentorId')
+         .populate('mentorId', 'name email');
+ 
+       if (!well) {
+@@ -161,7 +173,7 @@ class ApprovalWorkflowService {
+       const isAdmin = [USER_ROLES.ADMIN, USER_ROLES.SUPERADMIN].includes(rejecterRole);
+       const isMentor = rejecterRole === USER_ROLES.MENTOR;
+       
+-      if (isMentor && well.mentorId._id.toString() !== rejecterId.toString()) {
++      if (isMentor && !this.mentorCanReviewWell(well, rejecterId)) {
+         throw new Error(MESSAGES.ERROR.FORBIDDEN);
+       }
+       
+@@ -180,6 +192,7 @@ class ApprovalWorkflowService {
+         wellId,
+         {
+           mentorApprovalStatus: APPROVAL_STATUS.REJECTED,
++          ...(isMentor ? { mentorId: rejecterId } : {}),
+           mentorRemarks: remarks,
+           rejectionDate,
+           rejectedBy: rejecterId
+@@ -397,4 +410,4 @@ class ApprovalWorkflowService {
+   }
+ }
+ 
+-module.exports = new ApprovalWorkflowService();
+\ No newline at end of file
++module.exports = new ApprovalWorkflowService();
+diff --git a/services/assignmentService.js b/services/assignmentService.js
+index 1bd21fd..eddbd49 100644
+--- a/services/assignmentService.js
++++ b/services/assignmentService.js
+@@ -62,7 +62,7 @@ class AssignmentService {
+         // Also set mentorId on each student so admin/mentor can see assignments
+         await User.updateMany(
+           { _id: { $in: studentIds } },
+-          { $set: { mentorId: mentor._id } }
++          { $set: { mentorId: mentor._id, assignmentStatus: 'assigned' } }
+         );
+ 
+         // Invalidate cached dashboards so students immediately see their mentor
+@@ -162,6 +162,11 @@ class AssignmentService {
+         $addToSet: { assignedStudents: { $each: studentIds } }
+       });
+ 
++      await User.updateMany(
++        { _id: { $in: studentIds }, role: USER_ROLES.STUDENT },
++        { $set: { mentorId: mentor._id, assignmentStatus: 'assigned' } }
++      );
++
+       return {
+         success: true,
+         mentorId,
+@@ -180,7 +185,7 @@ class AssignmentService {
+    */
+   async getMatchedMentorsForStudent(studentId) {
+     const student = await User.findOne({ _id: studentId, role: USER_ROLES.STUDENT })
+-      .select('name email institutionId mentorId isActive')
++      .select('name email institutionId mentorId assignmentStatus isActive')
+       .lean();
+ 
+     if (!student) {
+@@ -272,7 +277,7 @@ class AssignmentService {
+    * @returns {Object}
+    */
+   async assignStudentToMentorManually(studentId, mentorId) {
+-    const student = await User.findOne({ _id: studentId, role: USER_ROLES.STUDENT }).select('name email institutionId mentorId isActive');
++    const student = await User.findOne({ _id: studentId, role: USER_ROLES.STUDENT }).select('name email institutionId mentorId assignmentStatus isActive');
+     if (!student) {
+       throw new Error('Student not found');
+     }
+@@ -323,6 +328,7 @@ class AssignmentService {
+     });
+ 
+     student.mentorId = mentor._id;
++    student.assignmentStatus = 'assigned';
+     await student.save();
+ 
+     cache.invalidateDashboard(String(student._id), 'student');
+@@ -338,6 +344,7 @@ class AssignmentService {
+         name: student.name,
+         email: student.email,
+         institutionId: student.institutionId,
++        assignmentStatus: student.assignmentStatus,
+       },
+       mentor: {
+         _id: String(mentor._id),
+@@ -348,6 +355,104 @@ class AssignmentService {
+     };
+   }
+ 
++  /**
++   * Remove a student from a mentor without deleting the student account.
++   * @param {String} mentorId
++   * @param {String} studentId
++   * @returns {Object}
++   */
++  async unassignStudentFromMentor(mentorId, studentId) {
++    const mentor = await User.findOne({ _id: mentorId, role: USER_ROLES.MENTOR })
++      .select('name email assignedStudents');
++    if (!mentor) {
++      throw new Error('Mentor not found');
++    }
++
++    const student = await User.findOne({ _id: studentId, role: USER_ROLES.STUDENT })
++      .select('name email mentorId assignmentStatus');
++    if (!student) {
++      throw new Error('Student not found');
++    }
++
++    const mentorIdString = String(mentor._id);
++    const studentMentorId = student.mentorId ? String(student.mentorId) : null;
++    const mentorHasStudent = Array.isArray(mentor.assignedStudents)
++      && mentor.assignedStudents.some((id) => String(id) === String(student._id));
++
++    if (studentMentorId !== mentorIdString && !mentorHasStudent) {
++      return {
++        mentorId: mentorIdString,
++        studentId: String(student._id),
++        changed: false,
++      };
++    }
++
++    await User.findByIdAndUpdate(mentor._id, {
++      $pull: { assignedStudents: student._id },
++    });
++
++    if (studentMentorId === mentorIdString) {
++      student.mentorId = null;
++      student.assignmentStatus = 'unassigned';
++      await student.save();
++    }
++
++    cache.invalidateDashboard(String(student._id), 'student');
++    cache.invalidateDashboard(mentorIdString, 'mentor');
++
++    return {
++      mentorId: mentorIdString,
++      studentId: String(student._id),
++      changed: true,
++      student: {
++        _id: String(student._id),
++        name: student.name,
++        email: student.email,
++        assignmentStatus: student.assignmentStatus,
++      },
++      mentor: {
++        _id: mentorIdString,
++        name: mentor.name,
++        email: mentor.email,
++      },
++    };
++  }
++
++  /**
++   * Remove the current mentor assignment for a student.
++   * @param {String} studentId
++   * @returns {Object}
++   */
++  async unassignStudent(studentId) {
++    const student = await User.findOne({ _id: studentId, role: USER_ROLES.STUDENT })
++      .select('name email mentorId assignmentStatus');
++
++    if (!student) {
++      throw new Error('Student not found');
++    }
++
++    if (!student.mentorId) {
++      if (student.assignmentStatus !== 'unassigned') {
++        student.assignmentStatus = 'unassigned';
++        await student.save();
++      }
++
++      return {
++        studentId: String(student._id),
++        mentorId: null,
++        changed: false,
++        student: {
++          _id: String(student._id),
++          name: student.name,
++          email: student.email,
++          assignmentStatus: student.assignmentStatus,
++        },
++      };
++    }
++
++    return this.unassignStudentFromMentor(String(student.mentorId), String(student._id));
++  }
++
+   /**
+    * Manually assign/reassign multiple students to mentors.
+    * @param {Array<{studentId: String, mentorId: String}>} assignments
+diff --git a/services/authService.js b/services/authService.js
+index 0a0eb78..5537299 100644
+--- a/services/authService.js
++++ b/services/authService.js
+@@ -187,6 +187,16 @@ class AuthService {
+         // Verify password
+         const isPasswordValid = await existingUser.matchPassword(password);
+         if (!isPasswordValid) {
++          if (existingUser.role === 'student') {
++            console.log(`⚠️ Local password mismatch for student ${normalizedEmail}; trying AICTE fallback`);
++            const aicteResult = await this.loginViaAICTE(normalizedEmail, password);
++
++            if (aicteResult.isStudent && aicteResult.response.success) {
++              console.log(`✅ AICTE fallback login successful for existing student ${normalizedEmail}`);
++              return aicteResult.response;
++            }
++          }
++
+           throw new Error(MESSAGES.ERROR.INVALID_CREDENTIALS);
+         }
+ 
+@@ -380,6 +390,7 @@ class AuthService {
+             user.profile = user.profile || {};
+             user.profile.phone = studentData.student_contact;
+           }
++          user.password = password;
+           await user.save();
+         }
+ 
+@@ -730,4 +741,4 @@ class AuthService {
+   }
+ }
+ 
+-module.exports = new AuthService();
+\ No newline at end of file
++module.exports = new AuthService();
+diff --git a/services/dashboardService.js b/services/dashboardService.js
+index 62f559f..d6bc629 100644
+--- a/services/dashboardService.js
++++ b/services/dashboardService.js
+@@ -147,16 +147,22 @@ class DashboardService {
+       console.log('📊 getMentorDashboard - mentorObjectId:', mentorObjectId);
+ 
+       // Get mentor information
+-      const mentor = await User.findById(mentorObjectId).populate('assignedStudents', 'name email phone institutionId');
++      const mentor = await User.findById(mentorObjectId).populate('assignedStudents', 'name email phone institutionId institutionName mentorId');
+       if (!mentor || mentor.role !== USER_ROLES.MENTOR) {
+         throw new Error('Invalid mentor');
+       }
+ 
+       console.log('✅ Mentor found:', mentor.name);
+ 
+-      // Get well statistics for mentor
++      const assignedStudentIds = (mentor.assignedStudents || []).map((student) => student._id);
++      const mentorWellMatch = assignedStudentIds.length
++        ? { studentId: { $in: assignedStudentIds } }
++        : { mentorId: mentorObjectId };
++
++      // Get well statistics for mentor's current students. Some older wells can have
++      // stale mentorId after reassignment, so studentId is the source of truth here.
+       const wellStats = await Well.aggregate([
+-        { $match: { mentorId: mentorObjectId } },
++        { $match: mentorWellMatch },
+         {
+           $group: {
+             _id: '$mentorApprovalStatus',
+@@ -169,7 +175,7 @@ class DashboardService {
+ 
+       // Get student statistics
+       const studentStats = await Well.aggregate([
+-        { $match: { mentorId: mentorObjectId } },
++        { $match: { studentId: { $in: assignedStudentIds } } },
+         {
+           $group: {
+             _id: '$studentId',
+@@ -291,15 +297,15 @@ class DashboardService {
+         ? dashboard.wells.total / dashboard.students.total 
+         : 0;
+ 
+-      dashboard.recentSubmittedWells = await Well.find({ mentorId: mentorObjectId })
+-        .populate('studentId', 'name email institutionId')
++      dashboard.recentSubmittedWells = await Well.find(mentorWellMatch)
++        .populate('studentId', 'name email institutionId institutionName')
+         .sort({ createdAt: -1 })
+         .limit(20)
+         .select('wellName address state district riskIndicators images createdAt studentId mentorApprovalStatus wellType');
+ 
+       // Get pending wells for review
+       dashboard.pendingWells = await Well.find({ 
+-        mentorId: mentorObjectId, 
++        ...mentorWellMatch,
+         mentorApprovalStatus: APPROVAL_STATUS.PENDING 
+       })
+         .populate('studentId', 'name email')
+@@ -309,7 +315,7 @@ class DashboardService {
+ 
+       // Get recent approvals
+       dashboard.recentApprovals = await Well.find({ 
+-        mentorId: mentorObjectId, 
++        ...mentorWellMatch,
+         mentorApprovalStatus: { $in: [APPROVAL_STATUS.APPROVED, APPROVAL_STATUS.REJECTED] }
+       })
+         .populate('studentId', 'name')
+@@ -898,4 +904,4 @@ class DashboardService {
+   }
+ }
+ 
+-module.exports = new DashboardService();
+\ No newline at end of file
++module.exports = new DashboardService();
+diff --git a/services/excelProcessingService.js b/services/excelProcessingService.js
+index 3396165..df541ab 100644
+--- a/services/excelProcessingService.js
++++ b/services/excelProcessingService.js
+@@ -73,6 +73,8 @@ class ExcelProcessingService {
+         row['Institution ID'] ||
+         row['Institute ID']
+       ),
++      city: safeString(row.City || row.city || row.CITY || row['Mentor City'] || row.mentorCity),
++      state: safeString(row.State || row.state || row.STATE || row['Mentor State'] || row.mentorState).toUpperCase(),
+       email: safeString(row.Email || row.email || row.EMAIL).toLowerCase(),
+       rowIndex,
+     };
+@@ -164,6 +166,24 @@ class ExcelProcessingService {
+         return;
+       }
+ 
++      if (teacherData.city.length > 100) {
++        results.failed.push({
++          row: rowIndex,
++          data: row,
++          error: 'City cannot exceed 100 characters'
++        });
++        return;
++      }
++
++      if (teacherData.state.length > 100) {
++        results.failed.push({
++          row: rowIndex,
++          data: row,
++          error: 'State cannot exceed 100 characters'
++        });
++        return;
++      }
++
+       // Check for duplicate email in current file
+       if (seenEmails.has(teacherData.email)) {
+         results.failed.push({
+@@ -234,6 +254,8 @@ class ExcelProcessingService {
+       institutionId: t.institutionId,
+       institutionName: t.institutionName || '',
+       pid: t.pid,
++      city: t.city || '',
++      state: t.state || '',
+       isActive: true,
+       mustChangePassword: true,
+       profile: {
+@@ -276,6 +298,8 @@ class ExcelProcessingService {
+           institutionId: teacher.institutionId,
+           institutionName: teacher.institutionName || originalData.institutionName || '',
+           pid: teacher.pid,
++          city: teacher.city || '',
++          state: teacher.state || '',
+           password: plainPasswords[index],
+           teacherId: teacher._id,
+           emailSent: true
+@@ -295,6 +319,8 @@ class ExcelProcessingService {
+           institutionId: teacher.institutionId,
+           institutionName: teacher.institutionName || originalData.institutionName || '',
+           pid: teacher.pid,
++          city: teacher.city || '',
++          state: teacher.state || '',
+           password: plainPasswords[index],
+           teacherId: teacher._id,
+           emailSent: false,
+diff --git a/services/pinwellStudentService.js b/services/pinwellStudentService.js
+new file mode 100644
+index 0000000..ee9f2d9
+--- /dev/null
++++ b/services/pinwellStudentService.js
+@@ -0,0 +1,109 @@
++const https = require('https');
++
++const PINWELL_STUDENTS_URL = 'https://internship.aicte-india.org/api/pinwell/apiGetPinWellStudent.php';
++const PINWELL_USERNAME = process.env.PINWELL_STUDENTS_USERNAME || 'studentsPinwell';
++const PINWELL_PASSWORD = process.env.PINWELL_STUDENTS_PASSWORD || 'Student#PinWell26';
++const CACHE_TTL_MS = 5 * 60 * 1000;
++const REQUEST_TIMEOUT_MS = 30000;
++
++let cachedPayload = null;
++let cachedAt = 0;
++
++const normalizeStudent = (student = {}) => {
++  const pinwellStatus = String(student.pinwell_status ?? student.pin_well_status ?? '').trim();
++
++  return {
++    uid: String(student.uid || student.student_uid || '').trim(),
++    student_first_name: String(student.student_first_name || '').trim(),
++    student_middle_name: String(student.student_middle_name || '').trim(),
++    student_last_name: String(student.student_last_name || '').trim(),
++    student_email: String(student.student_email || '').trim(),
++    account_status: String(student.account_status || '').trim(),
++    institute_id: String(student.institute_id || '').trim(),
++    institute_name: String(student.institute_name || '').trim(),
++    institute_location: String(student.institute_location || '').trim(),
++    student_highest_degree: String(student.student_highest_degree || '').trim(),
++    student_course: String(student.student_course || '').trim(),
++    student_stream: String(student.student_stream || '').trim(),
++    student_college_status: String(student.student_college_status || '').trim(),
++    pinwell_status: pinwellStatus,
++  };
++};
++
++const fetchJsonWithBasicAuth = () => new Promise((resolve, reject) => {
++  const authToken = Buffer.from(`${PINWELL_USERNAME}:${PINWELL_PASSWORD}`).toString('base64');
++  const request = https.get(PINWELL_STUDENTS_URL, {
++    headers: {
++      Authorization: `Basic ${authToken}`,
++      'Content-Type': 'application/json',
++    },
++    timeout: REQUEST_TIMEOUT_MS,
++  }, (response) => {
++    let body = '';
++
++    response.setEncoding('utf8');
++    response.on('data', (chunk) => {
++      body += chunk;
++    });
++    response.on('end', () => {
++      let payload;
++      try {
++        payload = JSON.parse(body);
++      } catch {
++        reject(new Error('PinWell student API returned invalid JSON'));
++        return;
++      }
++
++      if (response.statusCode < 200 || response.statusCode >= 300 || payload.status === false) {
++        reject(new Error(payload.message || `PinWell student API failed with status ${response.statusCode}`));
++        return;
++      }
++
++      resolve(payload);
++    });
++  });
++
++  request.on('timeout', () => {
++    request.destroy(new Error('PinWell student API request timed out'));
++  });
++  request.on('error', reject);
++});
++
++const getPinwellStudents = async ({ forceRefresh = false } = {}) => {
++  const now = Date.now();
++  if (!forceRefresh && cachedPayload && now - cachedAt < CACHE_TTL_MS) {
++    return cachedPayload;
++  }
++
++  try {
++    var payload = await fetchJsonWithBasicAuth();
++  } catch (firstError) {
++    try {
++      var payload = await fetchJsonWithBasicAuth();
++    } catch (secondError) {
++      if (cachedPayload) {
++        return { ...cachedPayload, isStale: true };
++      }
++      throw secondError || firstError;
++    }
++  }
++
++  const studentDetails = Array.isArray(payload.studentDetails) ? payload.studentDetails : [];
++  const students = studentDetails
++    .map(normalizeStudent)
++    .filter((student) => student.pinwell_status === '1');
++
++  cachedPayload = {
++    total: students.length,
++    sourceTotal: Number(payload.total_records || studentDetails.length || students.length),
++    students,
++    fetchedAt: new Date().toISOString(),
++  };
++  cachedAt = now;
++
++  return cachedPayload;
++};
++
++module.exports = {
++  getPinwellStudents,
++};
+diff --git a/services/wellService.js b/services/wellService.js
+index 5111a22..d2e3dbd 100644
+--- a/services/wellService.js
++++ b/services/wellService.js
+@@ -383,7 +383,7 @@ class WellService {
+    * @param {Object} options - Query options
+    * @returns {Object} Wells with pagination
+    */
+-  async getStudentWells(studentId, options = {}) {
++  async getStudentWells(studentId, options = {}, user = null) {
+     try {
+       // Ensure studentId is properly converted to ObjectId if needed
+       const mongoose = require('mongoose');
+@@ -392,6 +392,19 @@ class WellService {
+       if (typeof studentId === 'string' && mongoose.Types.ObjectId.isValid(studentId)) {
+         queryStudentId = new mongoose.Types.ObjectId(studentId);
+       }
++
++      if (user?.role === USER_ROLES.MENTOR) {
++        const mentorId = String(user._id);
++        const [student, mentorHasStudent, mentorHasWell] = await Promise.all([
++          User.findOne({ _id: queryStudentId, role: USER_ROLES.STUDENT }).select('mentorId').lean(),
++          User.exists({ _id: user._id, role: USER_ROLES.MENTOR, assignedStudents: queryStudentId }),
++          Well.exists({ studentId: queryStudentId, mentorId: user._id })
++        ]);
++        const studentMentorId = student?.mentorId ? String(student.mentorId) : '';
++        if (studentMentorId !== mentorId && !mentorHasStudent && !mentorHasWell) {
++          throw new Error(MESSAGES.ERROR.FORBIDDEN);
++        }
++      }
+       
+       const {
+         page = 1,
+@@ -502,7 +515,7 @@ class WellService {
+   async getWellById(wellId, user) {
+     try {
+       const well = await Well.findById(wellId)
+-        .populate('studentId', 'name email institutionId')
++        .populate('studentId', 'name email institutionId mentorId')
+         .populate('mentorId', 'name email');
+ 
+       if (!well) {
+@@ -740,10 +753,14 @@ class WellService {
+   checkWellAccess(well, user) {
+     switch (user.role) {
+       case USER_ROLES.STUDENT:
+-        return well.studentId._id.toString() === user._id.toString();
++        return String(well.studentId?._id || well.studentId) === String(user._id);
+       
+-      case USER_ROLES.MENTOR:
+-        return well.mentorId._id.toString() === user._id.toString();
++      case USER_ROLES.MENTOR: {
++        const mentorId = String(user._id);
++        const wellMentorId = well.mentorId ? String(well.mentorId._id || well.mentorId) : '';
++        const studentMentorId = well.studentId?.mentorId ? String(well.studentId.mentorId) : '';
++        return wellMentorId === mentorId || studentMentorId === mentorId;
++      }
+       
+       case USER_ROLES.ADMIN:
+       case USER_ROLES.SUPERADMIN:
+@@ -938,7 +955,9 @@ class WellService {
+    */
+   async getWellAIAnalysis(wellId, user) {
+     try {
+-      const well = await Well.findById(wellId).select('aiAnalysis studentId mentorId');
++      const well = await Well.findById(wellId)
++        .select('aiAnalysis studentId mentorId')
++        .populate('studentId', 'mentorId');
+ 
+       if (!well) {
+         throw new Error(MESSAGES.ERROR.WELL_NOT_FOUND);
+@@ -1005,4 +1024,4 @@ class WellService {
+   }
+ }
+ 
+-module.exports = new WellService();
+\ No newline at end of file
++module.exports = new WellService();

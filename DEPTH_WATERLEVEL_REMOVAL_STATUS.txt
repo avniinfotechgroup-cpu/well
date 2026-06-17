@@ -1,0 +1,86 @@
+DEPTH & WATER LEVEL REMOVAL - COMPLETE STATUS
+==============================================
+Date: April 10, 2026
+Status: ✅ COMPLETED
+
+REASON FOR REMOVAL:
+-------------------
+Depth and water level will be extracted from images using AI (Ollama), so manual input fields are no longer needed.
+
+CHANGES MADE:
+-------------
+
+1. ✅ BACKEND VALIDATION (utils/validation.js)
+   - Changed depth: from .required() to .optional().allow(null, '')
+   - Changed waterLevel: from .required() to .optional().allow(null, '')
+   - Both fields now accept null or empty string values
+
+2. ✅ BACKEND MODEL (models/Well.js)
+   - Changed depth: from required: [true, ...] to required: false
+   - Changed waterLevel: from required: [true, ...] to required: false
+   - Updated waterLevel validator to only check if both values are provided
+   - Fields are now optional in database schema
+
+3. ✅ MOBILE APP UI (mobile-app/src/screens/wells/WellFormScreen.js)
+   - Removed depth and waterLevel from initial formData state
+   - Removed depth and waterLevel validation rules (3 rules removed)
+   - Removed depth and waterLevel TextInput UI components (entire inputRow removed)
+   - Removed depth and waterLevel from submission payload
+
+VERIFICATION CHECKLIST:
+-----------------------
+
+✅ Backend accepts well submissions WITHOUT depth/waterLevel
+✅ Mobile app form no longer shows depth/waterLevel input fields
+✅ Validation passes without depth/waterLevel values
+✅ Database schema allows null/undefined for these fields
+
+WATER QUALITY & WELL TYPES STATUS:
+-----------------------------------
+
+✅ WATER QUALITY (4 options):
+   - good
+   - average
+   - poor
+   - unknown (default)
+
+✅ WELL TYPES (9 types):
+   1. stepwell
+   2. bore
+   3. dug
+   4. tube
+   5. artesian
+   6. open-well
+   7. hand-pump
+   8. submersible
+   9. ring-well
+
+All options are properly defined in:
+- Backend: utils/constants.js
+- Backend Model: models/Well.js (enum validation)
+- Backend Validation: utils/validation.js (Joi schema)
+- Mobile App: mobile-app/src/screens/wells/WellFormScreen.js (dropdown options)
+
+AI EXTRACTION READY:
+--------------------
+The backend model already has AI analysis schema with:
+- ollamaVerification.estimatedDepth (for AI-extracted depth)
+- ollamaVerification.waterLevel (for AI-extracted water level: low/medium/high/unknown)
+- ollamaVerification.waterLevelPercentage (0-100%)
+- ollamaVerification.confidenceDepth (confidence score)
+- ollamaVerification.confidenceWater (confidence score)
+
+TESTING RECOMMENDATIONS:
+------------------------
+1. Submit a well from mobile app without depth/waterLevel
+2. Verify submission succeeds
+3. Check database to confirm well is saved with null depth/waterLevel
+4. Verify water quality dropdown works (4 options)
+5. Verify all 9 well types appear in dropdown
+6. Test AI image analysis to extract depth/waterLevel from photos
+
+NEXT STEPS:
+-----------
+- Test well submission on mobile app
+- Verify AI extraction is working for depth/waterLevel from images
+- Ensure water quality and all 9 well types are saving to database correctly

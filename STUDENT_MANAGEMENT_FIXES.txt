@@ -1,0 +1,126 @@
+STUDENT MANAGEMENT PAGE - FIXES COMPLETED
+==========================================
+
+Date: Current Session
+Status: ✅ ALL FIXES COMPLETE
+
+ISSUES FIXED:
+-------------
+
+1. ✅ EDIT BUTTON ADDED
+   - File: web-app/src/pages/admin/StudentAssignment.jsx
+   - Added Edit icon import
+   - Added Edit button in ACTION column (between View and Manual Assign)
+   - Created edit modal with fields:
+     * Name (required)
+     * Email (required)
+     * Phone
+     * Institution ID
+     * Institution Name
+     * Active status (checkbox)
+   - Added handlers: handleOpenEdit, closeEditModal, handleSaveEdit
+   - Added state: editModalOpen, editStudent, editLoading
+
+2. ✅ UPDATE STUDENT API ADDED
+   - Frontend: web-app/src/services/api.js
+     * Added: updateStudent: (id, data) => adminApi.put(`/admin/students/${id}`, data)
+   
+   - Backend: routes/admin.js
+     * Added: PUT /api/admin/students/:id
+     * Updates: name, email, phone, institutionId, institutionName, isActive
+     * Returns success message and updated student data
+
+3. ✅ MANUAL ASSIGN DROPDOWN DEBUGGING
+   - Added institutionName to bulk assignment data structure
+   - Added error message when no mentors found: "No mentors found for this institution"
+   - This will help identify why dropdown is empty
+
+WHY DROPDOWN MIGHT BE EMPTY:
+-----------------------------
+
+The dropdown will be empty if:
+
+1. Student has no institutionId set
+   - Check: Student's institutionId field in database
+   - Solution: Use Edit button to set institutionId
+
+2. No mentors exist with matching institutionId
+   - Check: Mentors in same institution
+   - Solution: Ensure mentors have same institutionId as students
+
+3. All mentors are at capacity (20 students each)
+   - Check: Mentor assigned student count
+   - Solution: Add more mentors or increase capacity
+
+4. All mentors are inactive
+   - Check: Mentor isActive status
+   - Solution: Activate mentors
+
+HOW TO DEBUG:
+-------------
+
+1. Click "Manual Assign (1)" button for a student
+2. If dropdown shows "Select mentor" with no options:
+   - Look for red text: "No mentors found for this institution"
+   - Check student's Institution ID in the modal
+   - Click Edit button to verify/update institutionId
+   - Go to Teacher Management to check mentors with same institutionId
+
+3. Check browser console for API errors:
+   - Open DevTools (F12)
+   - Go to Console tab
+   - Look for errors when clicking Manual Assign
+
+4. Check Network tab:
+   - Open DevTools (F12)
+   - Go to Network tab
+   - Click Manual Assign button
+   - Look for API call to: /api/admin/assignments/students/matched-mentors
+   - Check response data to see if mentors array is empty
+
+TESTING THE FIXES:
+------------------
+
+1. EDIT BUTTON:
+   - Go to Student Management page
+   - Find any student row
+   - Click the Edit button (pencil icon)
+   - Modal should open with student details
+   - Modify any field
+   - Click "Save Changes"
+   - Verify student is updated
+
+2. MANUAL ASSIGN DROPDOWN:
+   - Select a student with checkbox
+   - Click "Manual Assign (1)" button
+   - Check if dropdown has mentor options
+   - If empty, check the error message below student name
+   - Use Edit button to verify/fix institutionId
+
+FILES MODIFIED:
+---------------
+1. web-app/src/pages/admin/StudentAssignment.jsx
+   - Added Edit icon import
+   - Added edit state variables
+   - Added edit handler functions
+   - Added Edit button in ACTION column
+   - Added Edit modal UI
+   - Added institutionName to bulk assignment data
+   - Added error message for empty mentors
+
+2. web-app/src/services/api.js
+   - Added updateStudent API function
+
+3. routes/admin.js
+   - Added PUT /api/admin/students/:id route
+   - Handles student updates
+
+NEXT STEPS:
+-----------
+1. Clear browser cache and refresh
+2. Test Edit button functionality
+3. Debug why Manual Assign dropdown is empty:
+   - Check student institutionId
+   - Check mentor institutionId
+   - Verify mentors exist and are active
+   - Check mentor capacity (should be < 20 students)

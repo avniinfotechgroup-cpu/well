@@ -1,0 +1,76 @@
+STUDENT ASSIGNMENT PAGE - FIXES COMPLETED
+==========================================
+
+Date: Current Session
+Status: ✅ ALL FIXES COMPLETE
+
+ISSUES FIXED:
+-------------
+
+1. ✅ AICTE PREFIX REMOVAL (Line 673)
+   - File: web-app/src/pages/admin/StudentAssignment.jsx
+   - Changed: {student.institutionId || '—'}
+   - To: {student.institutionId?.replace(/^AICTE[-_]?/i, '') || '—'}
+   - Result: "AICTE-1-287956231" will now display as "1-287956231"
+
+2. ✅ WELLS LIMIT DISPLAY (Line 689)
+   - File: web-app/src/pages/admin/StudentAssignment.jsx
+   - Changed: {student.wellsSubmitted || 0} / 20
+   - To: {student.wellsSubmitted || 0} / 5
+   - Result: Shows correct limit of 5 wells per student
+
+3. ✅ MANUAL MENTOR ASSIGNMENT (Already Working)
+   - Manual Assign button exists for each student
+   - Shows mentor capacity: "Assigned: X / 20"
+   - Dropdown shows available mentors from same institution
+   - Assignment limit is 20 students per mentor
+
+HOW TO VERIFY THE FIXES:
+-------------------------
+
+1. CLEAR BROWSER CACHE:
+   - Press Ctrl+Shift+Delete (Windows) or Cmd+Shift+Delete (Mac)
+   - Select "Cached images and files"
+   - Click "Clear data"
+
+2. HARD REFRESH THE PAGE:
+   - Press Ctrl+F5 (Windows) or Cmd+Shift+R (Mac)
+   - This forces the browser to reload all files
+
+3. CHECK THE FIXES:
+   - Go to Admin Dashboard → Student Assignment page
+   - Look at "INSTITUTION ID" column - should show "1-287956231" (no AICTE prefix)
+   - Look at "WELLS" column - should show "0 / 5" (not "0 / 20")
+   - Click "Manual Assign" button - should show mentor dropdown with "X / 20" capacity
+
+BACKEND VERIFICATION:
+---------------------
+✅ Backend constants are correct:
+   - MAX_WELLS_PER_STUDENT = 5 (in utils/constants.js)
+   - MAX_STUDENTS_PER_MENTOR = 20 (in utils/constants.js)
+
+✅ Backend API returns raw institutionId (e.g., "AICTE-1-287956231")
+✅ Frontend removes AICTE prefix during display
+
+ALL 12 CHANGES STATUS:
+----------------------
+1. ✅ Limits: 5 wells per student, 20 students per mentor
+2. ✅ Water quality field (all apps)
+3. ✅ All 9 well types (all apps)
+4. ✅ AICTE prefix removed from Student Report Excel
+5. ✅ Mentor Report shows Institute Name + PID column
+6. ✅ Onboard Excel Template has single "Institute PID" column
+7. ✅ Manual mentor assignment with 20 limit
+8. ✅ Edit button working
+9. ✅ Logo removed
+10. ✅ State-wise list
+11. ✅ Geotagged map
+12. ✅ AICTE prefix removed from Student Assignment page
+
+NEXT STEPS:
+-----------
+1. Clear browser cache and hard refresh
+2. Verify all changes are visible in UI
+3. Test manual mentor assignment functionality
+4. Check that wells limit shows 5 (not 20)
+5. Confirm AICTE prefix is removed from Institution ID column

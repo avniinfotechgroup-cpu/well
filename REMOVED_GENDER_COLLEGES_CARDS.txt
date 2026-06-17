@@ -1,0 +1,156 @@
+REMOVED GENDER & COLLEGES CARDS FROM DASHBOARD
+===============================================
+
+Date: Current Session
+Status: ✅ REMOVED FROM BOTH WEB & MOBILE APP
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+CARDS REMOVED:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+1. ❌ GENDER SIGNALS CARD
+   - Title: "Gender Signals"
+   - Value: "Not Captured" or "XF / YM"
+   - Helper: "X users without gender data"
+   - Trend: "Gender fields not available in current DB"
+   - REASON: Gender data not captured in database
+
+2. ❌ COLLEGES ONBOARDED CARD
+   - Title: "Colleges Onboarded"
+   - Value: "X/Y"
+   - Helper: "Onboarded / Total colleges"
+   - Trend: "X pending onboarding"
+   - REASON: Not relevant for current system
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FILES MODIFIED:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+WEB APP:
+--------
+File: web-app/src/pages/dashboard/AdminDashboard.jsx
+
+REMOVED:
+1. Gender Signals card from stats array (line ~1261-1268)
+   - Removed hasGenderSignals check
+   - Removed genderSplit display
+   - Removed "Gender fields not available" message
+
+2. Colleges Onboarded card from stats array (line ~1214-1220)
+   - Removed onboardingByInstitution display
+   - Removed "Onboarded / Total colleges" helper
+   - Removed pending onboarding trend
+
+RESULT: Dashboard now shows 6 stat cards instead of 8:
+1. Total Wells
+2. Active Users
+3. Pending Approvals
+4. Honorarium Paid
+5. Target Progress
+6. Mentor Activity
+
+MOBILE APP:
+-----------
+File: mobile-app/src/screens/dashboard/AdminDashboardScreen.js
+
+REMOVED:
+1. Gender Signals card from statCards array (line ~349)
+   - Removed genderSplit useMemo
+   - Removed hasGenderSignals variable
+   - Removed gender-related calculations
+
+2. Colleges-related variables (line ~328-332)
+   - Removed collegesOnboarded variable
+   - Removed collegesTotal variable
+   - Removed collegesPending variable
+
+RESULT: Dashboard now shows 7 stat cards instead of 8:
+1. Total Wells
+2. Mentors
+3. Students
+4. Pending Approvals
+5. Honorarium Paid
+6. Target Progress
+7. Monthly Growth
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+DASHBOARD LAYOUT IMPROVEMENT:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+BEFORE:
+- 8 cards in grid (4 columns on desktop)
+- 2 rows of cards
+- Gender & Colleges cards showing "Not Captured" / "N/A"
+- Cluttered appearance
+
+AFTER:
+- 6 cards in web app (cleaner 3x2 grid)
+- 7 cards in mobile app (better vertical layout)
+- Only relevant, actionable metrics shown
+- Cleaner, more focused dashboard
+- Better alignment and spacing
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+REMAINING STAT CARDS:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+WEB APP (6 cards):
+1. 📍 Total Wells - Shows total wells with trend
+2. 👥 Active Users - Shows active students + mentors
+3. ⏰ Pending Approvals - Shows wells awaiting review
+4. 💰 Honorarium Paid - Shows total disbursed amount
+5. 🎯 Target Progress - Shows progress towards 10,000 wells
+6. ✅ Mentor Activity - Shows active/total mentors ratio
+
+MOBILE APP (7 cards):
+1. 📍 Total Wells - Shows total wells with 7-day trend
+2. 👨‍🏫 Mentors - Shows registered mentors count
+3. 👥 Students - Shows enrolled students count
+4. ⏰ Pending Approvals - Shows wells awaiting review
+5. 💰 Honorarium Paid - Shows total disbursed amount
+6. 📊 Target Progress - Shows wells/target ratio
+7. 📈 Monthly Growth - Shows monthly growth percentage
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+TESTING:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+WEB APP:
+□ Clear browser cache (Ctrl+Shift+Delete)
+□ Hard refresh (Ctrl+F5)
+□ Login as Admin
+□ Go to Admin Dashboard
+□ Verify only 6 stat cards visible
+□ Verify NO "Gender Signals" card
+□ Verify NO "Colleges Onboarded" card
+□ Check grid alignment (should be 3x2)
+□ Verify all remaining cards display correctly
+
+MOBILE APP:
+□ Rebuild app: expo start --clear
+□ Login as Admin
+□ Go to Admin Dashboard
+□ Verify only 7 stat cards visible
+□ Verify NO "Gender Signals" card
+□ Verify NO "Colleges Onboarded" card
+□ Check vertical layout alignment
+□ Verify all remaining cards display correctly
+□ Test scrolling behavior
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+BENEFITS:
+=========
+
+✅ Cleaner Dashboard - Removed irrelevant/non-functional cards
+✅ Better Focus - Only actionable metrics shown
+✅ Improved Layout - Better grid alignment and spacing
+✅ No Confusion - No "Not Captured" or "N/A" messages
+✅ Consistent - Both web and mobile apps aligned
+✅ Professional - More polished appearance
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+STATUS: ✅ GENDER & COLLEGES CARDS REMOVED FROM BOTH PLATFORMS
+
+Dashboard ab clean aur focused hai! 🎉

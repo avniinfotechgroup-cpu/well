@@ -1,0 +1,25 @@
+ config/database.js                  |   33 +-
+ controllers/adminController.js      | 1021 ++++++++++++++++++++++++++++++-
+ controllers/authController.js       |    4 +-
+ controllers/profileController.js    |   87 +++
+ controllers/wellController.js       |    7 +-
+ models/User.js                      |   26 +-
+ models/Well.js                      |    4 +-
+ nodemon.json                        |    6 +-
+ package-lock.json                   | 1147 ++++++++++++++++++++++++++++++++++-
+ package.json                        |    9 +-
+ routes/admin.js                     |  231 ++++++-
+ routes/dashboard.js                 |    2 +-
+ routes/profile.js                   |   14 +
+ routes/wells.js                     |    2 +-
+ scripts/freePort.js                 |   45 ++
+ scripts/startProject.js             |  126 ++++
+ server.js                           |    2 +
+ services/approvalWorkflowService.js |   31 +-
+ services/assignmentService.js       |  111 +++-
+ services/authService.js             |   13 +-
+ services/dashboardService.js        |   24 +-
+ services/excelProcessingService.js  |   26 +
+ services/pinwellStudentService.js   |  109 ++++
+ services/wellService.js             |   33 +-
+ 24 files changed, 3035 insertions(+), 78 deletions(-)

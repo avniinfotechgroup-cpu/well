@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run *)",
+      "Bash(Select-Object -First 50)",
+      "Bash(Remove-Item \"c:\\\\Users\\\\PrathamSharma\\\\well\\\\web-app\\\\src\\\\pages\\\\public\\\\landing\\\\components\\\\TimelineStats.jsx\" -Force)",
+      "Bash(Get-Content \"c:\\\\Users\\\\PrathamSharma\\\\well\\\\controllers\\\\dashboardController.js\")",
+      "Bash(Select-Object -Last 30)",
+      "PowerShell(mongo \"mongodb://localhost:27017/mohua-wells\" --eval \"db.wells.find\\({}, {state:1, mentorApprovalStatus:1, _id:0}\\).limit\\(10\\).toArray\\(\\)\" 2>&1)",
+      "PowerShell(node c:\\\\Users\\\\PrathamSharma\\\\well\\\\test-api.js)",
+      "Bash(curl http://localhost:5001/api/public/state-stats)",
+      "Bash(curl http://localhost:5000/api/public/state-stats)",
+      "Bash(git add *)",
+      "Bash(git commit -m ' *)"
+    ]
+  }
+}

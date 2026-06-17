@@ -1,0 +1,31 @@
+{
+  "watch": [
+    "*.js",
+    "config/**/*.js",
+    "controllers/**/*.js",
+    "middleware/**/*.js",
+    "models/**/*.js",
+    "routes/**/*.js",
+    "services/**/*.js",
+    "utils/**/*.js"
+  ],
+  "ignore": [
+    "node_modules/**",
+    "logs",
+    "logs/**",
+    "logs/**/*",
+    "uploads/**",
+    "web-app/**",
+    "mobile-app/**",
+    "aibackend/**",
+    "*.test.js",
+    "scripts/**"
+  ],
+  "ext": "js,json",
+  "delay": 2500,
+  "signal": "SIGTERM",
+  "verbose": false,
+  "env": {
+    "NODE_ENV": "development"
+  }
+}
