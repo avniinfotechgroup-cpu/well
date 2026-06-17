@@ -10,7 +10,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 $remote = 'https://github.com/Ankush11903/well.git'
-$branch = 'ankush'
+$branch = 'newwwwww'
 
 & $git remote set-url origin $remote
 & $git checkout $branch 2>$null
